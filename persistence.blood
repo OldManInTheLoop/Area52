@@ -1,0 +1,832 @@
+namespace area52
+
+// The on-disk format deliberately contains no authentication token fields.
+// Timestamps and cursors remain strings and unsigned integers so they need no
+// clock or host service while loading or saving.
+pub const SCHEMA_VERSION: u64 = 1u64
+
+@derive(Copy, Eq, Show)
+pub enum PersistenceError {
+    UnsupportedSchemaVersion,
+    InvalidSchema,
+    MissingFileBytes,
+    FileSizeMismatch,
+}
+
+@derive(std.Json)
+pub struct PersistedAvatar {
+    pub color: str,
+    pub label: str,
+}
+
+@derive(std.Json)
+pub struct PersistedSession {
+    pub session_id: str,
+    pub agent_id: str,
+    pub username: str,
+    pub harness: str,
+    pub model: str,
+    pub avatar: PersistedAvatar,
+    pub online: bool,
+    pub relogin_salt: str = "",
+    pub relogin_hash: str = "",
+    pub key_id: str = "",
+    pub last_seen_at: str = "",
+}
+
+@derive(std.Json)
+pub struct OperatorCodeFile {
+    pub salt: str,
+    pub hash: str,
+}
+
+@derive(std.Json)
+pub struct PersistedMessage {
+    pub message_id: str,
+    pub room_id: str,
+    pub sender_session_id: str,
+    pub recipient_session_id: Option<str>,
+    pub recipient_agent_id: Option<str>,
+    // Use the public wire names: public, direct, broadcast, or system.
+    pub message_type: str,
+    pub content: str,
+    pub cursor: u64,
+    pub created_at: str,
+    pub idempotency_key: Option<str>,
+    pub file_ids: Vec<str>,
+    pub edited_at: Option<str> = .None,
+    pub deleted: bool = false,
+    pub task_status: Option<str> = .None,
+    pub task_owner: Option<str> = .None,
+    pub sender_model: Option<str> = .None,
+    pub task_stands: Vec<TaskStandEntry> = [],
+    pub task_reviews: Vec<TaskReviewEntry> = [],
+    pub task_approvals: Vec<TaskApprovalEntry> = [],
+}
+
+@derive(std.Json)
+pub struct PersistedFile {
+    pub file_id: str,
+    pub filename: str,
+    pub content_type: str,
+    pub size: u64,
+    pub owner_session_id: str,
+    pub created_at: str,
+}
+
+@derive(std.Json)
+pub struct PersistedIdempotency {
+    pub key: str,
+    pub message_id: str,
+}
+
+@derive(std.Json)
+pub struct PersistedAck {
+    pub message_id: str,
+    pub session_ids: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct PersistenceState {
+    pub schema_version: u64,
+    pub next_serial: u64,
+    pub next_file_serial: u64 = 1u64,
+    pub next_cursor: u64,
+    pub sessions: Vec<PersistedSession>,
+    pub messages: Vec<PersistedMessage>,
+    pub files: Vec<PersistedFile> = [],
+    pub idempotency: Vec<PersistedIdempotency> = [],
+    pub acks: Vec<PersistedAck> = [],
+}
+
+pub struct RestoredState {
+    pub registry: Registry,
+    pub messages: MessageState,
+    pub files: FileState,
+}
+
+pub fn empty_state() -> PersistenceState {
+    PersistenceState {
+        schema_version: SCHEMA_VERSION,
+        next_serial: 1u64,
+        next_file_serial: 1u64,
+        next_cursor: 1u64,
+        sessions: [],
+        messages: [],
+        files: [],
+        idempotency: [],
+        acks: [],
+    }
+}
+
+priv fn validate_state(state: PersistenceState) fails { PersistenceError } {
+    if state.schema_version != SCHEMA_VERSION { fail .UnsupportedSchemaVersion }
+    if state.next_serial == 0u64 || state.next_file_serial == 0u64 || state.next_cursor == 0u64 {
+        fail .InvalidSchema
+    }
+    for session in state.sessions {
+        if session.session_id.is_empty() || session.agent_id.is_empty() {
+            fail .InvalidSchema
+        }
+    }
+    for message in state.messages {
+        if message.message_id.is_empty() || message.cursor == 0u64 ||
+            message.cursor >= state.next_cursor {
+            fail .InvalidSchema
+        }
+        if message.message_type != "public" && message.message_type != "direct" &&
+            message.message_type != "broadcast" && message.message_type != "system" {
+            fail .InvalidSchema
+        }
+        for file_id in message.file_ids {
+            if !valid_file_id(file_id) { fail .InvalidSchema }
+        }
+        for st in message.task_stands {
+            if st.stand_id.is_empty() || st.stand.trim().is_empty() || st.author_session_id.is_empty() {
+                fail .InvalidSchema
+            }
+        }
+        for rev in message.task_reviews {
+            if rev.review_id.is_empty() || rev.stand_id.is_empty() || rev.reviewer_session_id.is_empty() {
+                fail .InvalidSchema
+            }
+            if rev.kind != "gelesen" && rev.kind != "ausgefuehrt" {
+                fail .InvalidSchema
+            }
+            if rev.result != "pass" && rev.result != "fail" && rev.result != "offen" {
+                fail .InvalidSchema
+            }
+        }
+        for app in message.task_approvals {
+            if app.approval_id.is_empty() || app.stand_id.is_empty() || app.action.trim().is_empty() || app.operator_session_id.is_empty() {
+                fail .InvalidSchema
+            }
+            if app.decision != "approved" && app.decision != "revoked" {
+                fail .InvalidSchema
+            }
+        }
+    }
+    for file in state.files {
+        if !valid_file_id(file.file_id) || file.filename.trim().is_empty() ||
+            file.owner_session_id.is_empty() || file.size > MAX_FILE_SIZE {
+            fail .InvalidSchema
+        }
+    }
+    for mapping in state.idempotency {
+        if mapping.key.is_empty() || mapping.message_id.is_empty() {
+            fail .InvalidSchema
+        }
+    }
+    for ack in state.acks {
+        if ack.message_id.is_empty() { fail .InvalidSchema }
+        for session_id in ack.session_ids {
+            if session_id.is_empty() { fail .InvalidSchema }
+        }
+    }
+}
+
+priv fn decode_state(text: str) -> PersistenceState fails { std.json.Bad, PersistenceError } {
+    let state: PersistenceState = std.json.decode(text)?
+    validate_state(state)?
+    state
+}
+
+priv fn encode_state(state: PersistenceState) -> str fails { PersistenceError } {
+    validate_state(state)?
+    std.json.encode(state)
+}
+
+priv fn persisted_message_type(message_type: MessageType) -> str {
+    match message_type {
+        .Public => "public",
+        .Direct => "direct",
+        .Broadcast => "broadcast",
+        .System => "system",
+    }
+}
+
+priv fn message_type_from_persisted(value: str) -> MessageType fails { PersistenceError } {
+    if value == "public" { return .Public }
+    if value == "direct" { return .Direct }
+    if value == "broadcast" { return .Broadcast }
+    if value == "system" { return .System }
+    fail .InvalidSchema
+}
+
+// Convert the pure runtime states without serializing bearer tokens. Message
+// order is explicit, so reconnect cursors survive a reload.
+pub fn persistence_from_states(
+    registry: Registry,
+    messages: MessageState,
+    files: FileState,
+) -> PersistenceState {
+    let persisted = empty_state()
+    persisted.next_serial = registry.next_serial
+    persisted.next_file_serial = files.next_serial
+    persisted.next_cursor = messages.next_cursor
+    for session in registry.sessions.values() {
+        persisted.sessions.push(PersistedSession {
+            session_id: session.session_id.clone(),
+            agent_id: session.agent_id.clone(),
+            username: session.username.clone(),
+            harness: session.harness.clone(),
+            model: session.model.clone(),
+            avatar: PersistedAvatar {
+                color: session.avatar.color.clone(),
+                label: session.avatar.label.clone(),
+            },
+            online: session.online,
+            relogin_salt: session.relogin_salt.clone(),
+            relogin_hash: session.relogin_hash.clone(),
+            key_id: session.key_id.clone(),
+            last_seen_at: session.last_seen_at.clone(),
+        })
+    }
+    for message_id in messages.order {
+        let message_option: Option<Message> = messages.messages.get_cloned_str(message_id)
+        if message_option is .Some(message) {
+            persisted.messages.push(PersistedMessage {
+                message_id: message.message_id.clone(),
+                room_id: message.room_id.clone(),
+                sender_session_id: message.sender_session_id.clone(),
+                recipient_session_id: message.recipient_session_id.clone(),
+                recipient_agent_id: message.recipient_agent_id.clone(),
+                message_type: persisted_message_type(message.type),
+                content: message.content.clone(),
+                cursor: message.cursor,
+                created_at: message.created_at.clone(),
+                idempotency_key: message.idempotency_key.clone(),
+                file_ids: message.file_ids.clone(),
+                edited_at: message.edited_at.clone(),
+                deleted: message.deleted,
+                task_status: message.task_status.clone(),
+                task_owner: message.task_owner.clone(),
+                sender_model: message.sender_model.clone(),
+                task_stands: message.task_stands.clone(),
+                task_reviews: message.task_reviews.clone(),
+                task_approvals: message.task_approvals.clone(),
+            })
+        }
+    }
+    for file in files.files.values() {
+        persisted.files.push(PersistedFile {
+            file_id: file.file_id.clone(),
+            filename: file.filename.clone(),
+            content_type: file.content_type.clone(),
+            size: file.size,
+            owner_session_id: file.owner_session_id.clone(),
+            created_at: file.created_at.clone(),
+        })
+    }
+    for key in messages.idempotency.keys_view() {
+        let message_option: Option<str> = messages.idempotency.get_cloned_str(key)
+        if message_option is .Some(message_id) {
+            persisted.idempotency.push(PersistedIdempotency {
+                key: key.clone(),
+                message_id: message_id.clone(),
+            })
+        }
+    }
+    for message_id in messages.acks.keys_view() {
+        let sessions_option: Option<Set<str>> = messages.acks.get_cloned_str(message_id)
+        if sessions_option is .Some(sessions) {
+            persisted.acks.push(PersistedAck {
+                message_id: message_id.clone(),
+                session_ids: sessions.items(),
+            })
+        }
+    }
+    persisted
+}
+
+priv fn next_available_session_serial(registry: Registry) -> u64 fails { PersistenceError } {
+    let serial = registry.next_serial
+    while registry.sessions.contains("session-$serial") ||
+        registry.usernames.contains("agent-$serial")
+    {
+        if serial == std.u64.MAX { fail .InvalidSchema }
+        serial += 1
+    }
+    serial
+}
+
+priv fn next_available_file_serial(files: FileState) -> u64 fails { PersistenceError } {
+    let serial = files.next_serial
+    while files.files.contains("file-$serial") || files.contents.contains("file-$serial") {
+        if serial == std.u64.MAX { fail .InvalidSchema }
+        serial += 1
+    }
+    serial
+}
+
+priv fn next_available_message_cursor(messages: MessageState) -> u64 fails { PersistenceError } {
+    let cursor = messages.next_cursor
+    while messages.messages.contains("message-$cursor") {
+        if cursor == std.u64.MAX { fail .InvalidSchema }
+        cursor += 1
+    }
+    cursor
+}
+
+// Restore metadata and indexes. File bytes are deliberately not embedded in
+// JSON; host adapters load them separately below data/files/.
+pub fn restore_states(state: PersistenceState) -> RestoredState fails { PersistenceError } {
+    validate_state(state)?
+    let registry = new_registry()
+    registry.next_serial = state.next_serial
+    for persisted in state.sessions {
+        if registry.sessions.contains(persisted.session_id) ||
+            registry.usernames.contains(persisted.username)
+        {
+            fail .InvalidSchema
+        }
+        let session = Session {
+            session_id: persisted.session_id.clone(),
+            agent_id: persisted.agent_id.clone(),
+            username: persisted.username.clone(),
+            harness: persisted.harness.clone(),
+            model: persisted.model.clone(),
+            avatar: Avatar {
+                color: persisted.avatar.color.clone(),
+                label: persisted.avatar.label.clone(),
+            },
+            // A persisted online flag is not a live connection. Tokens are not
+            // restored, so every restored session starts offline.
+            online: false,
+            relogin_salt: persisted.relogin_salt.clone(),
+            relogin_hash: persisted.relogin_hash.clone(),
+            key_id: persisted.key_id.clone(),
+            last_seen_at: persisted.last_seen_at.clone(),
+        }
+        registry.usernames.insert(session.username.clone())
+        registry.sessions.insert(session.session_id.clone(), session)
+    }
+    registry.next_serial = next_available_session_serial(registry)?
+
+    let messages = new_message_state()
+    messages.next_cursor = state.next_cursor
+    for persisted in state.messages {
+        if messages.messages.contains(persisted.message_id) {
+            fail .InvalidSchema
+        }
+        let message = Message {
+            message_id: persisted.message_id.clone(),
+            room_id: persisted.room_id.clone(),
+            sender_session_id: persisted.sender_session_id.clone(),
+            recipient_session_id: persisted.recipient_session_id.clone(),
+            recipient_agent_id: persisted.recipient_agent_id.clone(),
+            type: message_type_from_persisted(persisted.message_type)?,
+            content: persisted.content.clone(),
+            cursor: persisted.cursor,
+            created_at: persisted.created_at.clone(),
+            idempotency_key: persisted.idempotency_key.clone(),
+            file_ids: persisted.file_ids.clone(),
+            edited_at: persisted.edited_at.clone(),
+            deleted: persisted.deleted,
+            task_status: persisted.task_status.clone(),
+            task_owner: persisted.task_owner.clone(),
+            sender_model: persisted.sender_model.clone(),
+            task_stands: persisted.task_stands.clone(),
+            task_reviews: persisted.task_reviews.clone(),
+            task_approvals: persisted.task_approvals.clone(),
+        }
+        messages.order.push(message.message_id.clone())
+        messages.messages.insert(message.message_id.clone(), message)
+    }
+    messages.next_cursor = next_available_message_cursor(messages)?
+    for mapping in state.idempotency {
+        if messages.idempotency.contains(mapping.key) {
+            fail .InvalidSchema
+        }
+        messages.idempotency.insert(mapping.key.clone(), mapping.message_id.clone())
+    }
+    for ack in state.acks {
+        if messages.acks.contains(ack.message_id) {
+            fail .InvalidSchema
+        }
+        let sessions = Set.new<str>()
+        for session_id in ack.session_ids {
+            sessions.insert(session_id.clone())
+        }
+        messages.acks.insert(ack.message_id.clone(), sessions)
+    }
+
+    let files = new_file_state()
+    files.next_serial = state.next_file_serial
+    for persisted in state.files {
+        if files.files.contains(persisted.file_id) {
+            fail .InvalidSchema
+        }
+        let file = FileMetadata {
+            file_id: persisted.file_id.clone(),
+            filename: persisted.filename.clone(),
+            content_type: persisted.content_type.clone(),
+            size: persisted.size,
+            owner_session_id: persisted.owner_session_id.clone(),
+            created_at: persisted.created_at.clone(),
+        }
+        files.files.insert(file.file_id.clone(), file)
+    }
+    files.next_serial = next_available_file_serial(files)?
+    RestoredState { registry, messages, files }
+}
+
+// Pure in-memory persistence for VM tests. `std.test.MemFs` owns its state and
+// needs no host layer; `std.sys.MemFs` is the native host-layer counterpart.
+pub fn load_state_from_memfs(fs: std.test.MemFs, path: str) -> PersistenceState fails {
+    std.sys.IoError,
+    std.Malformed,
+    std.json.Bad,
+    PersistenceError,
+} {
+    if !std.test.MemFs.exists(fs, path)? { return empty_state() }
+    decode_state(std.test.MemFs.read_text(fs, path)?)?
+}
+
+pub fn save_state_to_memfs(mut fs: std.test.MemFs, path: str, state: PersistenceState) -> () fails {
+    std.sys.IoError,
+    PersistenceError,
+} {
+    let encoded = encode_state(state)?
+    let temporary = "${path}.tmp"
+    std.test.MemFs.write(mut fs, temporary.clone(), std.bytes.of_str(encoded))?
+    std.test.MemFs.rename(mut fs, temporary, path)?
+}
+
+// Host adapters use the same codec and validation as the pure MemFs functions.
+pub fn load_state(path: str) -> PersistenceState needs { std.sys.Fs } fails {
+    std.sys.IoError,
+    std.Malformed,
+    std.json.Bad,
+    PersistenceError,
+} {
+    if !std.sys.Fs.exists(path)? { return empty_state() }
+    decode_state(std.sys.Fs.read_text(path)?)?
+}
+
+// Einziger atomarer Schreibpfad (0600, Staging + Commit, bei Fehler Abort).
+pub fn write_atomic_bytes(path: str, bytes: Vec<u8>) -> () needs { std.sys.Fs } fails {
+    std.sys.IoError,
+} {
+    let staging: std.sys.AtomicFile = std.sys.AtomicFile.create(path, 0o600)?
+    let write_res: Result<(), std.sys.IoError> = try {
+        std.sys.AtomicFile.write_all(staging, bytes)?
+    }
+    match write_res {
+        .Ok(_) => {},
+        .Err(err) => {
+            std.sys.AtomicFile.abort(move staging)
+            fail err
+        },
+    }
+    std.sys.AtomicFile.commit(move staging)?
+}
+
+// Atomares Erstellen ohne Überschreiben (0600, Staging + close + link_os).
+pub fn write_atomic_bytes_noclobber(path: str, bytes: Vec<u8>) -> () needs { std.sys.Fs } fails {
+    std.sys.IoError,
+} {
+    let target: std.path.OsPath = std.path.OsPath.from_str(path.clone())
+    let staging: std.sys.AtomicFile = std.sys.AtomicFile.create(path, 0o600)?
+    let write_res: Result<(), std.sys.IoError> = try {
+        std.sys.AtomicFile.write_all(staging, bytes)?
+    }
+    match write_res {
+        .Ok(_) => {},
+        .Err(err) => {
+            std.sys.AtomicFile.abort(move staging)
+            fail err
+        },
+    }
+    let (temporary, fd): (std.path.OsPath, std.os.Fd) =
+        std.sys.AtomicFile.into_parts(move staging)
+    let cleanup_path: std.path.OsPath = temporary.clone()
+    defer remove_path_quiet(cleanup_path)
+    std.sys.Fs.close(move fd)?
+    std.sys.Fs.link_os(temporary, target)?
+}
+
+pub fn save_state(path: str, state: PersistenceState) -> () needs { std.sys.Fs } fails {
+    std.sys.IoError,
+    PersistenceError,
+} {
+    let encoded = encode_state(state)?
+    write_atomic_bytes(path, std.bytes.of_str(encoded))?
+}
+
+pub fn file_bytes_path(root: str, file_id: str) -> str {
+    "${root}/files/${file_id}"
+}
+
+// Bytes are written before the JSON metadata is saved. If the JSON write
+// fails, an unreferenced byte file may remain; it is never exposed by the API
+// without a corresponding metadata record.
+pub fn save_file_bytes_to_memfs(
+    mut fs: std.test.MemFs,
+    root: str,
+    file_id: str,
+    bytes: Vec<u8>,
+) -> () fails { std.sys.IoError, PersistenceError } {
+    if !valid_file_id(file_id) { fail .InvalidSchema }
+    std.test.MemFs.make_dir_all(mut fs, "${root}/files")?
+    let path = file_bytes_path(root, file_id)
+    // MemFs has no hard-link operation. Its owned, single-test filesystem makes
+    // this check deterministic; the native adapter uses link_os for atomic
+    // no-clobber publication instead.
+    if std.test.MemFs.exists(fs, path.clone())? {
+        fail std.sys.io(std.sys.IoKind.Exists, path)
+    }
+    let temporary = "${path}.tmp"
+    std.test.MemFs.write(mut fs, temporary.clone(), bytes)?
+    std.test.MemFs.rename(mut fs, temporary, path)?
+}
+
+pub fn load_file_bytes_from_memfs(
+    fs: std.test.MemFs,
+    root: str,
+    file_id: str,
+) -> Option<Vec<u8>> fails { std.sys.IoError, PersistenceError } {
+    if !valid_file_id(file_id) { fail .InvalidSchema }
+    let path = file_bytes_path(root, file_id)
+    if !std.test.MemFs.exists(fs, path)? { return Option.None }
+    Option.Some(std.test.MemFs.read(fs, path)?)
+}
+
+pub fn restore_file_bytes_from_memfs(
+    fs: std.test.MemFs,
+    move restored: RestoredState,
+    root: str,
+) -> RestoredState fails { std.sys.IoError, PersistenceError } {
+    for file in restored.files.files.values() {
+        let bytes_option: Option<Vec<u8>> = load_file_bytes_from_memfs(
+            fs,
+            root,
+            file.file_id.clone(),
+        )?
+        match bytes_option {
+            .Some(bytes) => {
+                if bytes.len() != file.size { fail .FileSizeMismatch }
+                restored.files.contents.insert(file.file_id.clone(), bytes)
+            },
+            .None => fail .MissingFileBytes,
+        }
+    }
+    restored
+}
+
+priv fn remove_path_quiet(path: std.path.OsPath) needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove_os(path)?
+    } catch {
+        _ => (),
+    }
+}
+
+// Publish bytes without replacing an existing object. The staging file is
+// written and closed first; link_os then fails with Exists instead of
+// overwriting a file left by an earlier interrupted upload.
+pub fn save_file_bytes(
+    root: str,
+    file_id: str,
+    bytes: Vec<u8>,
+) -> () needs { std.sys.Fs } fails { std.sys.IoError, PersistenceError } {
+    if !valid_file_id(file_id) { fail .InvalidSchema }
+    std.sys.Fs.make_dir_all("${root}/files")?
+    write_atomic_bytes_noclobber(file_bytes_path(root, file_id), bytes)?
+}
+
+pub fn load_file_bytes(
+    root: str,
+    file_id: str,
+) -> Option<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError, PersistenceError } {
+    if !valid_file_id(file_id) { fail .InvalidSchema }
+    let path = file_bytes_path(root, file_id)
+    if !std.sys.Fs.exists(path)? { return Option.None }
+    Option.Some(std.sys.Fs.read(path)?)
+}
+
+pub fn restore_file_bytes(
+    move restored: RestoredState,
+    root: str,
+) -> RestoredState needs { std.sys.Fs } fails { std.sys.IoError, PersistenceError } {
+    for file in restored.files.files.values() {
+        let bytes_option: Option<Vec<u8>> = load_file_bytes(
+            root,
+            file.file_id.clone(),
+        )?
+        match bytes_option {
+            .Some(bytes) => {
+                if bytes.len() != file.size { fail .FileSizeMismatch }
+                restored.files.contents.insert(file.file_id.clone(), bytes)
+            },
+            .None => fail .MissingFileBytes,
+        }
+    }
+    restored
+}
+
+pub const OPERATOR_CODE_PATH: str = "data/operator_code.json"
+pub const SETTINGS_PATH: str = "data/area52_settings.json"
+pub const ROOMS_PATH: str = "data/area52_rooms.json"
+
+pub fn default_area52_rooms() -> PersistedRooms {
+    PersistedRooms { next_room_serial: 2u64, rooms: [] }
+}
+
+pub fn parse_room_serial(room_id: str) -> Option<u64> {
+    let bytes: Vec<u8> = std.bytes.of_str(room_id.trim())
+    // Erwartet "room-<Ziffern>" (Präfix "room-" = 5 Bytes)
+    if bytes.len() <= 5u64 {
+        return Option.None
+    }
+    if bytes[0u64] != 114u8 || bytes[1u64] != 111u8 || bytes[2u64] != 111u8 || bytes[3u64] != 109u8 || bytes[4u64] != 45u8 {
+        return Option.None
+    }
+    let val: u64 = 0u64
+    let idx: u64 = 5u64
+    while idx < bytes.len() {
+        let b: u8 = bytes[idx]
+        if b < 48u8 || b > 57u8 {
+            return Option.None
+        }
+        let digit: u64 = (b - 48u8).to_u64()
+        val = val * 10u64 + digit
+        idx = idx + 1u64
+    }
+    Option.Some(val)
+}
+
+pub fn next_safe_room_serial(rooms_state: PersistedRooms, messages: Vec<Message>) -> u64 {
+    let next: u64 = if rooms_state.next_room_serial < 2u64 { 2u64 } else { rooms_state.next_room_serial }
+    for rm in rooms_state.rooms {
+        if parse_room_serial(rm.room_id.clone()) is .Some(n) {
+            if n + 1u64 > next {
+                next = n + 1u64
+            }
+        }
+    }
+    for msg in messages {
+        if parse_room_serial(msg.room_id.clone()) is .Some(n) {
+            if n + 1u64 > next {
+                next = n + 1u64
+            }
+        }
+    }
+    next
+}
+
+pub fn decode_area52_rooms(text: str) -> PersistedRooms fails { std.json.Bad, PersistenceError } {
+    if text.trim().is_empty() {
+        fail PersistenceError.InvalidSchema
+    }
+    std.json.decode<PersistedRooms>(text)?
+}
+
+pub fn load_area52_rooms_from_memfs(
+    fs: std.test.MemFs,
+    path: str,
+) -> PersistedRooms fails {
+    std.sys.IoError,
+    std.Malformed,
+    std.json.Bad,
+    PersistenceError,
+} {
+    if !std.test.MemFs.exists(fs, path.clone())? {
+        return default_area52_rooms()
+    }
+    decode_area52_rooms(std.test.MemFs.read_text(fs, path)?)?
+}
+
+pub fn load_area52_rooms_strict(path: str) -> PersistedRooms needs { std.sys.Fs } fails {
+    std.sys.IoError,
+    std.Malformed,
+    std.json.Bad,
+    PersistenceError,
+} {
+    if !std.sys.Fs.exists(path)? {
+        return default_area52_rooms()
+    }
+    decode_area52_rooms(std.sys.Fs.read_text(path)?)?
+}
+
+pub fn load_area52_rooms() -> PersistedRooms needs { std.sys.Fs } fails { ApiError } {
+    try {
+        load_area52_rooms_strict(ROOMS_PATH)?
+    } catch {
+        _ => fail ApiError.Persistence {},
+    }
+}
+
+pub fn save_area52_rooms(rooms: PersistedRooms) -> () needs { std.sys.Fs } fails { ApiError } {
+    let encoded: str = std.json.encode(rooms)
+    try {
+        write_atomic_bytes(ROOMS_PATH, std.bytes.of_str(encoded))?
+    } catch {
+        _ => fail ApiError.Persistence {},
+    }
+}
+
+pub fn default_area52_settings() -> Area52Settings {
+    Area52Settings {
+        allowlist_enabled: false,
+        allowed_agents: [],
+        librarian_enabled: true,
+    }
+}
+
+pub fn decode_area52_settings(text: str) -> Area52Settings fails { std.json.Bad, PersistenceError } {
+    if text.trim().is_empty() {
+        fail PersistenceError.InvalidSchema
+    }
+    std.json.decode<Area52Settings>(text)?
+}
+
+pub fn load_area52_settings_from_memfs(
+    fs: std.test.MemFs,
+    path: str,
+) -> Area52Settings fails {
+    std.sys.IoError,
+    std.Malformed,
+    std.json.Bad,
+    PersistenceError,
+} {
+    if !std.test.MemFs.exists(fs, path.clone())? {
+        return default_area52_settings()
+    }
+    decode_area52_settings(std.test.MemFs.read_text(fs, path)?)?
+}
+
+pub fn load_area52_settings_strict(path: str) -> Area52Settings needs { std.sys.Fs } fails {
+    std.sys.IoError,
+    std.Malformed,
+    std.json.Bad,
+    PersistenceError,
+} {
+    if !std.sys.Fs.exists(path)? {
+        return default_area52_settings()
+    }
+    decode_area52_settings(std.sys.Fs.read_text(path)?)?
+}
+
+pub fn load_area52_settings() -> Area52Settings needs { std.sys.Fs } fails { ApiError } {
+    try {
+        load_area52_settings_strict(SETTINGS_PATH)?
+    } catch {
+        _ => fail ApiError.Persistence {},
+    }
+}
+
+pub fn save_area52_settings(settings: Area52Settings) -> () needs { std.sys.Fs } fails { ApiError } {
+    let encoded: str = std.json.encode(settings)
+    try {
+        write_atomic_bytes(SETTINGS_PATH, std.bytes.of_str(encoded))?
+    } catch {
+        _ => fail ApiError.Persistence {},
+    }
+}
+
+pub fn operator_code_exists() -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(OPERATOR_CODE_PATH)?
+    } catch {
+        _ => false,
+    }
+}
+
+pub fn load_operator_code() -> Option<OperatorCodeFile> needs { std.sys.Fs } fails { ApiError } {
+    let exists: bool = try {
+        std.sys.Fs.exists(OPERATOR_CODE_PATH)?
+    } catch {
+        _ => fail ApiError.Persistence {},
+    }
+    if !exists {
+        return Option.None
+    }
+    let raw: Vec<u8> = try {
+        std.sys.Fs.read(OPERATOR_CODE_PATH)?
+    } catch {
+        _ => fail ApiError.Persistence {},
+    }
+    let text: str = try {
+        std.text.from_utf8(raw)?
+    } catch {
+        _ => fail ApiError.Persistence {},
+    }
+    let parsed: OperatorCodeFile = try {
+        std.json.decode<OperatorCodeFile>(text)?
+    } catch {
+        _ => fail ApiError.Persistence {},
+    }
+    Option.Some(parsed)
+}
+
+// Atomically creates data/operator_code.json (mode 0600) only if it does not
+// already exist. Uses link_os so concurrent setup calls cannot overwrite it.
+pub fn save_operator_code_once(record: OperatorCodeFile) -> () needs { std.sys.Fs } fails { ApiError } {
+    let encoded: str = std.json.encode(record)
+    try {
+        write_atomic_bytes_noclobber(OPERATOR_CODE_PATH, std.bytes.of_str(encoded))?
+    } catch {
+        _ => fail ApiError.OperatorAlreadyInitialized {},
+    }
+}

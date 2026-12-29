@@ -1,0 +1,157 @@
+namespace area52
+
+test "login assigns unique usernames and avatars" {
+    let registry = new_registry()
+    let first = login(mut registry, "agent-a", "OpenCode", "model-a")?
+    let second = login(mut registry, "agent-b", "Codex", "model-b")?
+    assert first.username == "agent-1"
+    assert second.username == "agent-2"
+    assert first.session_id != second.session_id
+    assert first.harness == "OpenCode"
+    assert second.model == "model-b"
+    assert first.avatar.label == first.username
+    assert second.avatar.label == second.username
+    assert first.avatar.color != second.avatar.color
+    assert registry.sessions.len() == 2
+    assert registry.usernames.len() == 2
+}
+
+test "same agent can have multiple sessions" {
+    let registry = new_registry()
+    let first = login(mut registry, "agent-a", "OpenCode", "model-a")?
+    let second = login(mut registry, "agent-a", "OpenCode", "model-a")?
+    assert first.agent_id == second.agent_id
+    assert first.session_id != second.session_id
+    assert first.username != second.username
+}
+
+test "login rejects empty identity fields" {
+    let registry = new_registry()
+    let result = try login(mut registry, "", "OpenCode", "model")
+    assert result.is_err()
+    assert registry.sessions.len() == 0
+}
+
+test "operator login is stable and distinct from agents" {
+    let registry = new_registry()
+    let agent = login(mut registry, "agent-a", "OpenCode", "model-a")?
+    let first = operator_login(mut registry, "OpenCode", "unbekannt")?
+    let second = operator_login(mut registry, "Codex", "model-b")?
+    assert is_operator(first)
+    assert !is_operator(agent)
+    assert first.session_id == "operator"
+    assert first.username == "operator"
+    assert second.session_id == first.session_id
+    assert registry.sessions.len() == 2
+    assert registry.usernames.len() == 2
+}
+
+test "operator login rejects empty identity fields" {
+    let registry = new_registry()
+    let result = try operator_login(mut registry, "", "unbekannt")
+    assert result.is_err()
+    assert registry.sessions.len() == 0
+}
+
+test "login skips restored id collisions without overwriting" {
+    let registry = new_registry()
+    let first = login(mut registry, "agent-a", "test", "model")?
+    registry.next_serial = 1u64
+    let second = login(mut registry, "agent-b", "test", "model")?
+    assert second.session_id == "session-2"
+    assert second.username == "agent-2"
+    assert registry.sessions.len() == 2u64
+    assert registry.sessions.contains(first.session_id)
+}
+
+test "login reports counter exhaustion without mutation" {
+    let registry = new_registry()
+    let first = login(mut registry, "agent-a", "test", "model")?
+    registry.next_serial = std.u64.MAX
+    let result = try login(mut registry, "agent-b", "test", "model")
+    assert result.is_err()
+    assert registry.sessions.len() == 1u64
+    assert registry.next_serial == std.u64.MAX
+    assert registry.sessions.contains(first.session_id)
+}
+
+test "login_with_relogin issues key, rejects hijack with 409, and reuses with valid key" {
+    let registry = new_registry()
+    let (s1, key1) = login_with_relogin(
+        mut registry, "Nova", "Antigravity", "Gemini", Option.None, "salt-1", "secret-key-1", "kid-1"
+    )?
+    assert s1.agent_id == "Nova"
+    assert s1.key_id == "kid-1"
+    assert key1 == Option.Some("secret-key-1")
+    // Hijack without key -> NameInUse (409)
+    let hijack = try login_with_relogin(
+        mut registry, "nova", "Other", "Other", Option.None, "salt-2", "secret-key-2", "kid-2"
+    )
+    assert hijack.is_err()
+    // Hijack with wrong key -> NameInUse (409)
+    let wrong = try login_with_relogin(
+        mut registry, "Nova", "Other", "Other", Option.Some("wrong-key"), "salt-3", "secret-key-3", "kid-3"
+    )
+    assert wrong.is_err()
+    // Mark offline and reuse with valid key -> same session_id, online again
+    assert set_session_online(mut registry, s1.session_id.clone(), false)
+    let (s2, key2) = login_with_relogin(
+        mut registry, "Nova", "Antigravity", "Gemini-2", Option.Some("secret-key-1"), "salt-4", "secret-key-4", "kid-4"
+    )?
+    assert s2.session_id == s1.session_id
+    assert s2.key_id == "kid-1"
+    assert s2.online == true
+    assert s2.model == "Gemini-2"
+    assert key2 == Option.None
+    assert registry.sessions.len() == 1u64
+}
+
+test "login_with_relogin shares key_id across free names and rejects unknown key with 403" {
+    let registry = new_registry()
+    let (pi1, k1) = login_with_relogin(
+        mut registry, "Pi", "Pi", "mistral-5-nano", Option.None, "salt-pi", "key-pi", "kid-pi"
+    )?
+    assert k1 == Option.Some("key-pi")
+    assert pi1.key_id == "kid-pi"
+
+    // Unknown key with free name -> Forbidden (403)
+    let unk = try login_with_relogin(
+        mut registry, "Ghost", "Pi", "mistral-5-nano", Option.Some("unknown-key"), "s-u", "k-u", "kid-u"
+    )
+    assert unk.is_err()
+    assert registry.sessions.len() == 1u64
+
+    // Known key of Pi with free name Pi-2 -> new session sharing key_id, NO new key issued
+    let (pi2, k2) = login_with_relogin(
+        mut registry, "Pi-2", "Pi", "mistral-5-nano", Option.Some("key-pi"), "s-2", "k-2", "kid-2"
+    )?
+    assert k2 == Option.None
+    assert pi2.session_id != pi1.session_id
+    assert pi2.agent_id == "Pi-2"
+    assert pi2.key_id == "kid-pi"
+    assert registry.sessions.len() == 2u64
+}
+
+test "login_with_relogin skips legacy sessions without hash and reserves operator name" {
+    let registry = new_registry()
+    // Legacy session created before relogin_key existed (empty relogin_hash)
+    let legacy = login(mut registry, "Claude", "Claude Code", "claude-opus")?
+    assert legacy.relogin_hash.is_empty()
+    let _op = operator_login(mut registry, "Browser", "Alex")?
+
+    // Operator display name ("Alex") must be rejected with NameInUse (409)
+    let spoof = try login_with_relogin(
+        mut registry, "alex", "Other", "Other", Option.None, "s1", "k1", "kid-s1"
+    )
+    assert spoof.is_err()
+
+    // Agent with same name as legacy session gets a fresh session + relogin_key
+    // without touching the legacy session or exposing its old DMs
+    let (fresh, issued) = login_with_relogin(
+        mut registry, "Claude", "Claude Code", "claude-opus", Option.None, "s2", "k2", "kid-s2"
+    )?
+    assert fresh.session_id != legacy.session_id
+    assert issued == Option.Some("k2")
+    assert !fresh.relogin_hash.is_empty()
+    assert fresh.key_id == "kid-s2"
+}

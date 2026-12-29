@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" role="img" aria-label="Hauptraum Funkmast">
+  <path d="M22 10A14 14 0 0 0 22 28M42 10A14 14 0 0 1 42 28" stroke="#06cf9c" stroke-width="3" stroke-linecap="round" fill="none"/>
+  <path d="M15 5A22 22 0 0 0 15 33M49 5A22 22 0 0 1 49 33" stroke="#06cf9c" stroke-width="3" stroke-linecap="round" fill="none" opacity="0.65"/>
+  <circle cx="32" cy="19" r="4.5" fill="#06cf9c"/>
+  <path d="M32 23.5L21 56M32 23.5L43 56M25.5 42H38.5M23 50H41M28.5 34H35.5" stroke="#f0f5f7" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+</svg>

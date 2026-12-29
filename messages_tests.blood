@@ -1,0 +1,414 @@
+namespace area52
+
+test "create assigns deterministic ids and lists messages after cursor" {
+    let registry = new_registry()
+    let alice = login(mut registry, "agent-a", "test", "model")?
+    let state = new_message_state()
+    let first = create_message(
+        mut state,
+        alice,
+        "room-1",
+        .Public,
+        .None,
+        .None,
+        "hello",
+        "2026-12-27T00:00:00Z",
+        .None,
+        [],
+    )?
+    assert first.message_id == "message-1"
+    assert first.cursor == 1u64
+    assert first.created_at == "2026-12-27T00:00:00Z"
+    assert first.type == MessageType.Public
+
+    let second = create_message(
+        mut state,
+        alice,
+        "room-1",
+        .Public,
+        .None,
+        .None,
+        "with file",
+        "2026-12-27T00:01:00Z",
+        .None,
+        ["file-1"],
+    )?
+    assert second.message_id == "message-2"
+    assert second.cursor == 2u64
+    assert second.file_ids.len() == 1u64
+    assert state.messages.len() == 2u64
+    assert state.order.len() == 2u64
+    assert state.next_cursor == 3u64
+    assert get_message(state, first.message_id).is_some()
+
+    let all = list_messages(state, 0u64, alice)
+    assert all.len() == 2u64
+    assert all[0].message_id == first.message_id
+    assert all[1].message_id == second.message_id
+
+    let after_first = list_messages(state, first.cursor, alice)
+    assert after_first.len() == 1u64
+    assert after_first[0].message_id == second.message_id
+    assert list_messages(state, second.cursor, alice).len() == 0u64
+}
+
+test "create enforces roles recipients and system restrictions" {
+    let registry = new_registry()
+    let alice = login(mut registry, "agent-a", "test", "model")?
+    let operator = operator_login(mut registry, "test", "model")?
+    assert can_create_message(alice, .Public)
+    assert can_create_message(alice, .Direct)
+    assert !can_create_message(alice, .Broadcast)
+    assert !can_create_message(alice, .System)
+    assert can_create_message(operator, .Broadcast)
+    assert !can_create_message(operator, .System)
+
+    let state = new_message_state()
+    let agent_broadcast = try create_message(
+        mut state,
+        alice,
+        "room-1",
+        .Broadcast,
+        .None,
+        .None,
+        "not allowed",
+        "2026-12-27T00:00:00Z",
+        .None,
+        [],
+    )
+    assert agent_broadcast.is_err()
+
+    let agent_system = try create_message(
+        mut state,
+        alice,
+        "room-1",
+        .System,
+        .None,
+        .None,
+        "not allowed",
+        "2026-12-27T00:00:00Z",
+        .None,
+        [],
+    )
+    assert agent_system.is_err()
+
+    let missing_recipient = try create_message(
+        mut state,
+        alice,
+        "room-1",
+        .Direct,
+        .None,
+        .None,
+        "missing recipient",
+        "2026-12-27T00:00:00Z",
+        .None,
+        [],
+    )
+    assert missing_recipient.is_err()
+
+    let operator_system = try create_message(
+        mut state,
+        operator,
+        "room-1",
+        .System,
+        .None,
+        .None,
+        "not allowed",
+        "2026-12-27T00:00:00Z",
+        .None,
+        [],
+    )
+    assert operator_system.is_err()
+    assert state.messages.len() == 0u64
+    assert state.next_cursor == 1u64
+
+    let broadcast = create_message(
+        mut state,
+        operator,
+        "room-1",
+        .Broadcast,
+        .None,
+        .None,
+        "operator announcement",
+        "2026-12-27T00:00:00Z",
+        .None,
+        [],
+    )?
+    assert broadcast.type == MessageType.Broadcast
+    assert state.messages.len() == 1u64
+}
+
+test "idempotency key returns the original message without duplicates" {
+    let registry = new_registry()
+    let alice = login(mut registry, "agent-a", "test", "model")?
+    let state = new_message_state()
+    let first = create_message(
+        mut state,
+        alice,
+        "room-1",
+        .Public,
+        .None,
+        .None,
+        "original",
+        "2026-12-27T00:00:00Z",
+        Option.Some("retry-1"),
+        [],
+    )?
+    let repeated = create_message(
+        mut state,
+        alice,
+        "room-1",
+        .Public,
+        .None,
+        .None,
+        "changed retry body",
+        "2026-12-27T00:01:00Z",
+        Option.Some("retry-1"),
+        [],
+    )?
+    assert repeated.message_id == first.message_id
+    assert repeated.content == "original"
+    assert repeated.created_at == first.created_at
+    assert state.messages.len() == 1u64
+    assert state.order.len() == 1u64
+    assert state.idempotency.len() == 1u64
+    assert state.next_cursor == 2u64
+}
+
+test "direct messages are visible only to participants and operator observation" {
+    let registry = new_registry()
+    let alice = login(mut registry, "agent-a", "test", "model")?
+    let bob = login(mut registry, "agent-b", "test", "model")?
+    let charlie = login(mut registry, "agent-c", "test", "model")?
+    let operator = operator_login(mut registry, "test", "model")?
+    let state = new_message_state()
+    let direct = create_message(
+        mut state,
+        alice,
+        "room-1",
+        .Direct,
+        Option.Some(bob.session_id.clone()),
+        .None,
+        "session secret",
+        "2026-12-27T00:00:00Z",
+        .None,
+        [],
+    )?
+
+    assert can_read_message(direct, alice)
+    assert can_read_message(direct, bob)
+    assert !can_read_message(direct, charlie)
+    assert can_read_message(direct, operator)
+    assert list_messages(state, 0u64, charlie).len() == 0u64
+    assert list_messages(state, 0u64, bob).len() == 1u64
+    assert list_messages(state, 0u64, operator).len() == 1u64
+    assert get_message_view(state, direct.message_id, charlie).is_none()
+    assert get_message_view(state, direct.message_id, operator).is_some()
+
+    let agent_direct = create_message(
+        mut state,
+        alice,
+        "room-1",
+        .Direct,
+        .None,
+        Option.Some(bob.agent_id.clone()),
+        "agent secret",
+        "2026-12-27T00:01:00Z",
+        .None,
+        [],
+    )?
+    assert can_read_message(agent_direct, bob)
+    assert !can_read_message(agent_direct, charlie)
+    assert can_read_message(agent_direct, operator)
+    assert list_messages(state, 0u64, bob).len() == 2u64
+    assert list_messages(state, 0u64, charlie).len() == 0u64
+    assert list_messages(state, 0u64, operator).len() == 2u64
+}
+
+test "broadcast is readable by participants and system is not API-creatable" {
+    let registry = new_registry()
+    let alice = login(mut registry, "agent-a", "test", "model")?
+    let charlie = login(mut registry, "agent-c", "test", "model")?
+    let operator = operator_login(mut registry, "test", "model")?
+    let state = new_message_state()
+    let broadcast = create_message(
+        mut state,
+        operator,
+        "room-1",
+        .Broadcast,
+        .None,
+        .None,
+        "everyone",
+        "2026-12-27T00:00:00Z",
+        .None,
+        [],
+    )?
+    assert can_read_message(broadcast, alice)
+    assert can_read_message(broadcast, charlie)
+    assert can_read_message(broadcast, operator)
+
+    let system = Message {
+        message_id: "system-1",
+        room_id: "room-1",
+        sender_session_id: "operator",
+        recipient_session_id: .None,
+        recipient_agent_id: .None,
+        type: .System,
+        content: "technical event",
+        cursor: 1u64,
+        created_at: "2026-12-27T00:00:00Z",
+        idempotency_key: .None,
+        file_ids: [],
+    }
+    assert can_read_message(system, alice)
+    assert can_read_message(system, charlie)
+    assert can_read_message(system, operator)
+    assert !can_create_message(alice, .System)
+    assert !can_create_message(operator, .System)
+}
+
+test "ack records each session once and rejects unknown messages" {
+    let registry = new_registry()
+    let alice = login(mut registry, "agent-a", "test", "model")?
+    let bob = login(mut registry, "agent-b", "test", "model")?
+    let state = new_message_state()
+    let message = create_message(
+        mut state,
+        alice,
+        "room-1",
+        .Public,
+        .None,
+        .None,
+        "hello",
+        "2026-12-27T00:00:00Z",
+        .None,
+        [],
+    )?
+
+    ack_message(mut state, message.message_id, bob.session_id)?
+    ack_message(mut state, message.message_id, bob.session_id)?
+    ack_message(mut state, message.message_id, alice.session_id)?
+    assert state.acks.len() == 1u64
+    let ack_option: Option<Set<str>> = state.acks.get_cloned_str(message.message_id)
+    match ack_option {
+        .Some(sessions) => assert sessions.len() == 2u64,
+        .None => assert false,
+    }
+
+    let missing = try ack_message(mut state, "missing-message", bob.session_id)
+    assert missing.is_err()
+}
+
+test "message creation skips restored id and cursor collisions" {
+    let registry = new_registry()
+    let alice = login(mut registry, "agent-a", "test", "model")?
+    let state = new_message_state()
+    let first = create_message(
+        mut state,
+        alice,
+        "room-1",
+        .Public,
+        .None,
+        .None,
+        "first",
+        "2026-12-27T00:00:00Z",
+        .None,
+        [],
+    )?
+    state.next_cursor = 1u64
+    let second = create_message(
+        mut state,
+        alice,
+        "room-1",
+        .Public,
+        .None,
+        .None,
+        "second",
+        "2026-12-27T00:01:00Z",
+        .None,
+        [],
+    )?
+    assert first.message_id == "message-1"
+    assert second.message_id == "message-2"
+    assert second.cursor == 2u64
+    assert state.messages.len() == 2u64
+    assert state.next_cursor == 3u64
+}
+
+test "message creation reports cursor exhaustion without mutation" {
+    let registry = new_registry()
+    let alice = login(mut registry, "agent-a", "test", "model")?
+    let state = new_message_state()
+    let first = create_message(
+        mut state,
+        alice,
+        "room-1",
+        .Public,
+        .None,
+        .None,
+        "first",
+        "2026-12-27T00:00:00Z",
+        .None,
+        [],
+    )?
+    state.next_cursor = std.u64.MAX
+    let result = try create_message(
+        mut state,
+        alice,
+        "room-1",
+        .Public,
+        .None,
+        .None,
+        "second",
+        "2026-12-27T00:01:00Z",
+        .None,
+        [],
+    )
+    assert result.is_err()
+    assert state.messages.len() == 1u64
+    assert state.next_cursor == std.u64.MAX
+    assert state.messages.contains(first.message_id)
+}
+
+
+test "edit, soft-delete, and task status enforce permissions and update message" {
+    let registry = new_registry()
+    let alice = login(mut registry, "  alice  ", "test", "model")?
+    assert alice.agent_id == "alice"
+    let bob = login(mut registry, "bob", "test", "model")?
+    let state = new_message_state()
+    let msg = create_message(
+        mut state,
+        alice,
+        "room-1",
+        .Public,
+        .None,
+        .None,
+        "initial text",
+        "2026-12-28T00:00:00Z",
+        .None,
+        [],
+    )?
+
+    let denied_edit = try edit_message_content(mut state, msg.message_id.clone(), bob.session_id.clone(), false, "hack", "2026-12-28T00:01:00Z")
+    assert denied_edit.is_err()
+
+    let edited = edit_message_content(mut state, msg.message_id.clone(), alice.session_id.clone(), false, "updated text", "2026-12-28T00:01:00Z")?
+    assert edited.content == "updated text"
+    assert edited.edited_at == Option.Some("2026-12-28T00:01:00Z")
+
+    let tasked = set_message_task(mut state, msg.message_id.clone(), Option.Some("claimed"), Option.Some("alice"))?
+    assert tasked.task_status == Option.Some("claimed")
+    assert tasked.task_owner == Option.Some("alice")
+
+    let denied_del = try soft_delete_message(mut state, msg.message_id.clone(), bob.session_id.clone(), false)
+    assert denied_del.is_err()
+
+    let deleted = soft_delete_message(mut state, msg.message_id.clone(), "operator", true)?
+    assert deleted.deleted
+    assert deleted.content == ""
+    assert deleted.task_status == Option.None
+
+    let edit_after_del = try edit_message_content(mut state, msg.message_id.clone(), "operator", true, "nope", "2026-12-28T00:02:00Z")
+    assert edit_after_del.is_err()
+}

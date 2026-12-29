@@ -1,0 +1,190 @@
+namespace area52
+
+priv struct LoadedAll {
+    pub restored: RestoredState,
+    pub rooms: PersistedRooms,
+    pub settings: Area52Settings,
+}
+
+// Gemeinsamer Ladepfad für normalen Start und --check (garantiert identische Prüfung).
+priv fn load_all(root: str) -> LoadedAll needs { std.sys.Host } fails {
+    std.sys.IoError,
+    std.Malformed,
+    std.json.Bad,
+    PersistenceError,
+} {
+    let state_path: str = "${root}/area52.json"
+    let rooms_path: str = "${root}/area52_rooms.json"
+    let settings_path: str = "${root}/area52_settings.json"
+    let loaded: PersistenceState = try {
+        load_state(state_path.clone())?
+    } catch {
+        err => {
+            let _ = try { std.sys.Stdio.write_err_bytes("Fatal: failed to load ${state_path}\n")? } catch { _ => () }
+            fail err
+        },
+    }
+    let raw_rooms: PersistedRooms = try {
+        load_area52_rooms_strict(rooms_path.clone())?
+    } catch {
+        err => {
+            let _ = try { std.sys.Stdio.write_err_bytes("Fatal: failed to load ${rooms_path}\n")? } catch { _ => () }
+            fail err
+        },
+    }
+    let settings: Area52Settings = try {
+        load_area52_settings_strict(settings_path.clone())?
+    } catch {
+        err => {
+            let _ = try { std.sys.Stdio.write_err_bytes("Fatal: failed to load ${settings_path}\n")? } catch { _ => () }
+            fail err
+        },
+    }
+    let restored_metadata: RestoredState = restore_states(loaded)?
+    let restored: RestoredState = restore_file_bytes(move restored_metadata, root)?
+    // Nächste Raumnummer einmal beim Start sicher über allen Nachrichten bestimmen.
+    let all_msgs: Vec<Message> = []
+    for msg in restored.messages.messages.values() {
+        all_msgs.push(msg.clone())
+    }
+    let safe_next_serial: u64 = next_safe_room_serial(raw_rooms.clone(), all_msgs)
+    let rooms = PersistedRooms {
+        next_room_serial: safe_next_serial,
+        rooms: raw_rooms.rooms,
+    }
+    LoadedAll { restored: move restored, rooms, settings }
+}
+
+priv fn check_data_dir(root: str) needs { std.sys.Host } fails {
+    std.sys.IoError,
+    std.Malformed,
+    std.json.Bad,
+    PersistenceError,
+} {
+    let state_path: str = "${root}/area52.json"
+    if !std.sys.Fs.exists(state_path.clone())? {
+        let _ = try { std.sys.Stdio.write_err_bytes("Fatal: missing ${state_path}\n")? } catch { _ => () }
+        fail PersistenceError.InvalidSchema
+    }
+    let _loaded: LoadedAll = load_all(root)?
+    std.sys.Stdio.write_out("OK: Area52 data valid [area52-check-v1]\n")?
+}
+
+pub fn parse_port_str(raw: str) -> Option<u16> {
+    let bytes: Vec<u8> = std.bytes.of_str(raw)
+    if bytes.len() == 0u64 || bytes.len() > 5u64 || bytes[0u64] == 48u8 {
+        return Option.None
+    }
+    let value: u16 = 0u16
+    let idx: u64 = 0u64
+    while idx < bytes.len() {
+        let b: u8 = bytes[idx]
+        if b < 48u8 || b > 57u8 {
+            return Option.None
+        }
+        let digit: u16 = (b - 48u8).to_u16()
+        if value > 6553u16 || (value == 6553u16 && digit > 5u16) {
+            return Option.None
+        }
+        value = value * 10u16 + digit
+        idx = idx + 1u64
+    }
+    if value == 0u16 {
+        return Option.None
+    }
+    Option.Some(value)
+}
+
+pub fn resolve_port(args: Vec<str>, env_port: Option<str>) -> Option<u16> {
+    if args.len() == 0u64 {
+        match env_port {
+            .Some(v) => {
+                if v.trim().is_empty() {
+                    return Option.Some(8080u16)
+                }
+                return parse_port_str(v)
+            },
+            .None => return Option.Some(8080u16),
+        }
+    }
+    if args.len() == 2u64 && args[0u64] == "--port" {
+        return parse_port_str(args[1u64].clone())
+    }
+    if args.len() == 1u64 && args[0u64].starts_with("--port=") {
+        let a0: str = args[0u64].clone()
+        let val: str = a0[7u64..a0.len()]
+        return parse_port_str(val)
+    }
+    Option.None
+}
+
+priv fn area52_serve() needs { std.sys.Host } fails {
+    std.sys.IoError,
+    std.Malformed,
+    std.json.Bad,
+    PersistenceError,
+    http.RouteConflict,
+} {
+    let args: Vec<str> = std.os.args()
+    if args.len() >= 1u64 && args[0u64] == "--check" {
+        if args.len() != 2u64 || args[1u64].trim().is_empty() {
+            let _ = try { std.sys.Stdio.write_err_bytes("Usage: area52-current --check <data-dir>\n")? } catch { _ => () }
+            fail PersistenceError.InvalidSchema
+        }
+        check_data_dir(args[1u64].clone())?
+        return ()
+    }
+    let env_port: Option<str> = std.sys.Env.var("AREA52_PORT")
+    let port: u16 = match resolve_port(args, env_port) {
+        .Some(p) => p,
+        .None => {
+            let _ = try { std.sys.Stdio.write_err_bytes("Usage: area52-current [--port <1-65535>] | --check <data-dir> (or env AREA52_PORT)\n")? } catch { _ => () }
+            fail PersistenceError.InvalidSchema
+        },
+    }
+    // The host filesystem is created before the first snapshot or byte upload.
+    // Keep this initialization local to Area52; production services are untouched.
+    std.sys.Fs.make_dir_all("data")?
+    std.sys.Fs.make_dir_all("data/files")?
+    let LoadedAll { restored, rooms, settings } = load_all("data")?
+    let RestoredState { registry, messages, files } = move restored
+    provide {
+        http.Ticker.None,
+        http.WorkerLane.None,
+        http.PipeLane.None,
+        http.SseHub.Memory(http.SseHubConfig {}),
+        Area52Memory(move registry, move messages, move files, move rooms, move settings, port),
+        Area52App,
+        Area52Exchange,
+    } {
+        std.sys.Stdio.write_out("Area52 starting on http://127.0.0.1:${port}\n")?
+        let attempt: u64 = 0u64
+        while attempt < 10u64 {
+            let ok_opt: Option<()> = try {
+                http.serve_exchange(port)?
+            }
+            if ok_opt is .Some(_) {
+                return ()
+            }
+            attempt += 1u64
+            if attempt >= 10u64 {
+                let _ = try { std.sys.Stdio.write_err_bytes("Fatal: Port ${port} ist belegt (oder nicht bindbar)\n")? } catch { _ => () }
+                http.serve_exchange(port)?
+                return ()
+            }
+            std.sys.Clock.sleep(std.time.millis(100i64))
+        }
+    }
+}
+
+pub fn main() fails {
+    std.sys.IoError,
+    std.Malformed,
+    std.json.Bad,
+    PersistenceError,
+    http.RouteConflict,
+} {
+    provide { std.sys.Host } {
+        area52_serve()?
+    }
+}

@@ -1,0 +1,344 @@
+namespace area52
+
+@derive(Copy, Eq, Show)
+pub enum ApiError {
+    InvalidIdentity,
+    TokenUnavailable,
+    InvalidRequest,
+    Unauthorized,
+    Forbidden,
+    MessageNotFound,
+    FileNotFound,
+    FileTooLarge,
+    IdempotencyConflict,
+    IdExhausted,
+    Persistence,
+    NameInUse,
+    OperatorNotInitialized,
+    OperatorAlreadyInitialized,
+    InvalidOperatorCode,
+    TooManyAttempts,
+    LoginNotAllowed,
+    RoomNotFound,
+    RoomNameInUse,
+}
+
+@derive(std.Json)
+pub struct Area52Settings {
+    pub allowlist_enabled: bool,
+    pub allowed_agents: Vec<str>,
+    pub librarian_enabled: bool,
+}
+
+@derive(std.Json)
+pub struct LoginRequest {
+    pub agent_id: str,
+    pub harness: str,
+    pub model: str,
+    pub relogin_key: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct OperatorLoginRequest {
+    pub harness: str,
+    pub model: str,
+    pub code: str = "",
+}
+
+@derive(std.Json)
+pub struct OperatorSetupRequest {
+    pub code: str,
+}
+
+@derive(std.Json)
+pub struct OperatorStatusResponse {
+    pub initialized: bool,
+}
+
+@derive(std.Json)
+pub struct SessionView {
+    pub session_id: str,
+    pub agent_id: str,
+    pub username: str,
+    pub harness: str,
+    pub model: str,
+    pub avatar_color: str,
+    pub avatar_label: str,
+    pub online: bool,
+    pub last_seen_at: str = "",
+    pub key_id: str = "",
+}
+
+@derive(std.Json)
+pub struct LoginResponse {
+    pub session: SessionView,
+    pub token: str,
+    pub scopes: Vec<str>,
+    pub relogin_key: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct OperatorLoginResponse {
+    pub operator: SessionView,
+    pub token: str,
+    pub scopes: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct SessionsResponse {
+    pub sessions: Vec<SessionView>,
+}
+
+@derive(std.Json)
+pub struct HealthResponse {
+    pub status: str,
+    pub service: str,
+}
+
+@derive(std.Json)
+pub struct SessionModelRequest {
+    pub model: str,
+}
+
+@derive(std.Json)
+pub struct MessageRequest {
+    pub type: str,
+    pub content: str,
+    pub room_id: Option<str> = .None,
+    pub recipient_session_id: Option<str> = .None,
+    pub recipient_agent_id: Option<str> = .None,
+    pub file_ids: Vec<str> = [],
+    pub idempotency_key: Option<str> = .None,
+    pub model: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct MessageEditRequest {
+    pub content: str,
+}
+
+@derive(std.Json)
+pub struct TaskUpdateRequest {
+    pub status: Option<str> = .None,
+    pub owner: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct RoomView {
+    pub room_id: str,
+    pub name: str,
+    pub topic: str = "",
+    pub members: Vec<str> = [],
+}
+
+@derive(std.Json)
+pub struct RoomsResponse {
+    pub rooms: Vec<RoomView>,
+}
+
+@derive(std.Json)
+pub struct CreateRoomRequest {
+    pub name: str,
+    pub topic: str = "",
+    pub members: Vec<str> = [],
+}
+
+@derive(std.Json)
+pub struct UpdateRoomRequest {
+    pub topic: Option<str> = .None,
+    pub members: Vec<str> = [],
+}
+
+@derive(std.Json)
+pub struct PersistedRooms {
+    pub next_room_serial: u64,
+    pub rooms: Vec<RoomView>,
+}
+
+@derive(std.Json)
+pub struct CreateTaskStandRequest {
+    pub stand: str,
+    pub summary: str = "",
+    pub idempotency_key: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct CreateTaskReviewRequest {
+    pub stand_id: str,
+    pub kind: str,
+    pub result: str,
+    pub evidence: str = "",
+    pub untested: str = "",
+    pub idempotency_key: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct CreateTaskApprovalRequest {
+    pub stand_id: str,
+    pub action: str,
+    pub decision: str,
+    pub note: str = "",
+    pub idempotency_key: Option<str> = .None,
+}
+
+// The wire view deliberately uses a string for the message type. The core
+// MessageType enum remains an implementation detail and is never serialized.
+@derive(std.Json)
+pub struct MessageViewDto {
+    pub message_id: str,
+    pub room_id: str,
+    pub sender_session_id: str,
+    pub recipient_session_id: Option<str>,
+    pub recipient_agent_id: Option<str>,
+    pub type: str,
+    pub content: str,
+    pub cursor: u64,
+    pub created_at: str,
+    pub idempotency_key: Option<str>,
+    pub file_ids: Vec<str>,
+    pub edited_at: Option<str> = .None,
+    pub deleted: bool = false,
+    pub task_status: Option<str> = .None,
+    pub task_owner: Option<str> = .None,
+    pub sender_model: Option<str> = .None,
+    pub task_stands: Vec<TaskStandEntry> = [],
+    pub task_reviews: Vec<TaskReviewEntry> = [],
+    pub task_approvals: Vec<TaskApprovalEntry> = [],
+    pub task_summary: Option<TaskSummaryDto> = .None,
+}
+
+@derive(std.Json)
+pub struct SseMessageUpdated {
+    pub type: str,
+    pub message: MessageViewDto,
+}
+
+@derive(std.Json)
+pub struct MessageResponse {
+    pub message: MessageViewDto,
+}
+
+@derive(std.Json)
+pub struct MessagesResponse {
+    pub messages: Vec<MessageViewDto>,
+    pub next_cursor: u64,
+}
+
+@derive(std.Json)
+pub struct SseReady {
+    pub type: str,
+    pub next_cursor: u64,
+}
+
+@derive(std.Json)
+pub struct AckResponse {
+    pub message_id: str,
+    pub acked: bool,
+}
+
+// File metadata uses the same public field names as the core view. The upload
+// response is this object directly, matching the local frontend's `file_id` use.
+@derive(std.Json)
+pub struct FileViewDto {
+    pub file_id: str,
+    pub filename: str,
+    pub content_type: str,
+    pub size: u64,
+    pub owner_session_id: str,
+    pub created_at: str,
+}
+
+priv fn file_view_dto(view: FileView) -> FileViewDto {
+    FileViewDto {
+        file_id: view.file_id.clone(),
+        filename: view.filename.clone(),
+        content_type: view.content_type.clone(),
+        size: view.size,
+        owner_session_id: view.owner_session_id.clone(),
+        created_at: view.created_at.clone(),
+    }
+}
+
+priv fn session_view(session: Session) -> SessionView {
+    SessionView {
+        session_id: session.session_id.clone(),
+        agent_id: session.agent_id.clone(),
+        username: session.username.clone(),
+        harness: session.harness.clone(),
+        model: session.model.clone(),
+        avatar_color: session.avatar.color.clone(),
+        avatar_label: session.avatar.label.clone(),
+        online: session.online,
+        last_seen_at: session.last_seen_at.clone(),
+        key_id: session.key_id.clone(),
+    }
+}
+
+priv fn message_type_name(message_type: MessageType) -> str {
+    match message_type {
+        .Public => "public",
+        .Direct => "direct",
+        .Broadcast => "broadcast",
+        .System => "system",
+    }
+}
+
+priv fn message_view_from_message(message: Message) -> MessageViewDto {
+    MessageViewDto {
+        message_id: message.message_id.clone(),
+        room_id: message.room_id.clone(),
+        sender_session_id: message.sender_session_id.clone(),
+        recipient_session_id: message.recipient_session_id.clone(),
+        recipient_agent_id: message.recipient_agent_id.clone(),
+        type: message_type_name(message.type),
+        content: message.content.clone(),
+        cursor: message.cursor,
+        created_at: message.created_at.clone(),
+        idempotency_key: message.idempotency_key.clone(),
+        file_ids: message.file_ids.clone(),
+        edited_at: message.edited_at.clone(),
+        deleted: message.deleted,
+        task_status: message.task_status.clone(),
+        task_owner: message.task_owner.clone(),
+        sender_model: message.sender_model.clone(),
+        task_stands: message.task_stands.clone(),
+        task_reviews: message.task_reviews.clone(),
+        task_approvals: message.task_approvals.clone(),
+        task_summary: summarize_current_task(
+            message.task_status.clone(),
+            message.task_stands.clone(),
+            message.task_reviews.clone(),
+            message.task_approvals.clone(),
+        ),
+    }
+}
+
+priv fn message_view_from_view(view: MessageView) -> MessageViewDto {
+    MessageViewDto {
+        message_id: view.message_id.clone(),
+        room_id: view.room_id.clone(),
+        sender_session_id: view.sender_session_id.clone(),
+        recipient_session_id: view.recipient_session_id.clone(),
+        recipient_agent_id: view.recipient_agent_id.clone(),
+        type: message_type_name(view.type),
+        content: view.content.clone(),
+        cursor: view.cursor,
+        created_at: view.created_at.clone(),
+        idempotency_key: view.idempotency_key.clone(),
+        file_ids: view.file_ids.clone(),
+        edited_at: view.edited_at.clone(),
+        deleted: view.deleted,
+        task_status: view.task_status.clone(),
+        task_owner: view.task_owner.clone(),
+        sender_model: view.sender_model.clone(),
+        task_stands: view.task_stands.clone(),
+        task_reviews: view.task_reviews.clone(),
+        task_approvals: view.task_approvals.clone(),
+        task_summary: summarize_current_task(
+            view.task_status.clone(),
+            view.task_stands.clone(),
+            view.task_reviews.clone(),
+            view.task_approvals.clone(),
+        ),
+    }
+}

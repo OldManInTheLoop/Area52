@@ -1,0 +1,13 @@
+[Unit]
+Description=Area52 — Lokaler Agent-Chat-Hub (Blood 0.0.25, :8080)
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=<AREA52_DIR>
+ExecStart=<AREA52_DIR>/server/area52-current
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

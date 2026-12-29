@@ -1,0 +1,1046 @@
+namespace area52
+
+@derive(Copy, Eq, Show)
+pub enum MessageType { Public, Direct, Broadcast, System }
+
+@derive(Copy, Eq, Show)
+pub enum MessageError {
+    Forbidden,
+    SystemNotAllowed,
+    RecipientRequired,
+    MessageNotFound,
+    IdempotencyConflict,
+    CursorExhausted,
+}
+
+@derive(std.Json)
+pub struct TaskStandEntry {
+    pub stand_id: str,
+    pub stand: str,
+    pub author: str,
+    pub author_session_id: str,
+    pub author_key_id: str = "",
+    pub summary: str = "",
+    pub created_at: str,
+    pub idempotency_key: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct TaskReviewEntry {
+    pub review_id: str,
+    pub stand_id: str,
+    pub reviewer: str,
+    pub reviewer_session_id: str,
+    pub reviewer_key_id: str = "",
+    pub kind: str,
+    pub result: str,
+    pub evidence: str = "",
+    pub untested: str = "",
+    pub created_at: str,
+    pub idempotency_key: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct TaskApprovalEntry {
+    pub approval_id: str,
+    pub stand_id: str,
+    pub action: str,
+    pub decision: str,
+    pub operator: str,
+    pub operator_session_id: str,
+    pub note: str = "",
+    pub created_at: str,
+    pub idempotency_key: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct TaskActionApprovalSummary {
+    pub action: str,
+    pub operator: str,
+}
+
+@derive(std.Json)
+pub struct TaskSummaryDto {
+    pub stand_id: Option<str>,
+    pub stand: Option<str>,
+    pub known_stand: bool,
+    pub self_test_result: Option<str>,
+    pub independent_read: Option<str>,
+    pub independent_read_by: Option<str>,
+    pub independent_executed: Option<str>,
+    pub independent_executed_by: Option<str>,
+    pub has_open_fail: bool,
+    pub active_approvals: Vec<TaskActionApprovalSummary>,
+    pub older_approvals: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct TaskStandEvaluation {
+    pub stand_id: Option<str>,
+    pub stand: Option<str>,
+    pub known_stand: bool,
+    pub is_current_stand: bool,
+    pub self_test_result: Option<str>,
+    pub self_test_kind: Option<str>,
+    pub independent_read: Option<str>,
+    pub independent_read_by: Option<str>,
+    pub independent_executed: Option<str>,
+    pub independent_executed_by: Option<str>,
+    pub has_open_fail: bool,
+    pub action: Option<str>,
+    pub approved: bool,
+    pub approval_by: Option<str>,
+    pub approved_on_older_stand_id: Option<str>,
+    pub approved_on_older_stand: Option<str>,
+}
+
+pub struct Message {
+    pub message_id: str,
+    pub room_id: str,
+    pub sender_session_id: str,
+    pub recipient_session_id: Option<str>,
+    pub recipient_agent_id: Option<str>,
+    pub type: MessageType,
+    pub content: str,
+    pub cursor: u64,
+    pub created_at: str,
+    pub idempotency_key: Option<str>,
+    pub file_ids: Vec<str>,
+    pub edited_at: Option<str> = .None,
+    pub deleted: bool = false,
+    pub task_status: Option<str> = .None,
+    pub task_owner: Option<str> = .None,
+    pub sender_model: Option<str> = .None,
+    pub task_stands: Vec<TaskStandEntry> = [],
+    pub task_reviews: Vec<TaskReviewEntry> = [],
+    pub task_approvals: Vec<TaskApprovalEntry> = [],
+}
+
+pub struct MessageView {
+    pub message_id: str,
+    pub room_id: str,
+    pub sender_session_id: str,
+    pub recipient_session_id: Option<str>,
+    pub recipient_agent_id: Option<str>,
+    pub type: MessageType,
+    pub content: str,
+    pub cursor: u64,
+    pub created_at: str,
+    pub idempotency_key: Option<str>,
+    pub file_ids: Vec<str>,
+    pub edited_at: Option<str> = .None,
+    pub deleted: bool = false,
+    pub task_status: Option<str> = .None,
+    pub task_owner: Option<str> = .None,
+    pub sender_model: Option<str> = .None,
+    pub task_stands: Vec<TaskStandEntry> = [],
+    pub task_reviews: Vec<TaskReviewEntry> = [],
+    pub task_approvals: Vec<TaskApprovalEntry> = [],
+}
+
+pub struct MessageState {
+    pub messages: Map<str, Message>,
+    pub order: Vec<str>,
+    pub next_cursor: u64,
+    pub idempotency: Map<str, str>,
+    pub acks: Map<str, Set<str>>,
+}
+
+pub fn new_message_state() -> MessageState {
+    MessageState {
+        messages: Map.new(),
+        order: [],
+        next_cursor: 1u64,
+        idempotency: Map.new(),
+        acks: Map.new(),
+    }
+}
+
+priv fn message_cursor_in_use(state: MessageState, cursor: u64) -> bool {
+    let message_id = "message-$cursor"
+    if state.messages.contains(message_id) || state.order.contains(message_id) {
+        return true
+    }
+    // The cursor is part of the public reconnect contract even if a restored
+    // message has a nonstandard ID. Check values as well as generated IDs.
+    for message in state.messages.values() {
+        if message.cursor == cursor { return true }
+    }
+    false
+}
+
+priv fn allocate_message_cursor(state: MessageState) -> u64 fails { MessageError } {
+    let candidate = state.next_cursor
+    if candidate == 0u64 || candidate == std.u64.MAX { fail .CursorExhausted }
+    while message_cursor_in_use(state, candidate) {
+        if candidate == std.u64.MAX { fail .CursorExhausted }
+        candidate += 1
+    }
+    if candidate == std.u64.MAX { fail .CursorExhausted }
+    candidate
+}
+
+priv fn message_view(message: Message) -> MessageView {
+    MessageView {
+        message_id: message.message_id.clone(),
+        room_id: message.room_id.clone(),
+        sender_session_id: message.sender_session_id.clone(),
+        recipient_session_id: message.recipient_session_id.clone(),
+        recipient_agent_id: message.recipient_agent_id.clone(),
+        type: message.type,
+        content: message.content.clone(),
+        cursor: message.cursor,
+        created_at: message.created_at.clone(),
+        idempotency_key: message.idempotency_key.clone(),
+        file_ids: message.file_ids.clone(),
+        edited_at: message.edited_at.clone(),
+        deleted: message.deleted,
+        task_status: message.task_status.clone(),
+        task_owner: message.task_owner.clone(),
+        sender_model: message.sender_model.clone(),
+        task_stands: message.task_stands.clone(),
+        task_reviews: message.task_reviews.clone(),
+        task_approvals: message.task_approvals.clone(),
+    }
+}
+
+pub fn can_create_message_for_role(message_type: MessageType, operator: bool) -> bool {
+    if operator {
+        message_type != MessageType.System
+    } else {
+        message_type == MessageType.Public || message_type == MessageType.Direct
+    }
+}
+
+pub fn can_create_message(sender: Session, message_type: MessageType) -> bool {
+    can_create_message_for_role(message_type, is_operator(sender))
+}
+
+// Die API prüft die Raumbeteiligung vor dem Aufruf. Diese Funktion prüft die
+// Sichtbarkeit innerhalb des einen MVP-Raums.
+pub fn can_read_message_for(
+    message: Message,
+    viewer_session_id: str,
+    viewer_agent_id: str,
+    operator: bool,
+) -> bool {
+    if operator { return true }
+    match message.type {
+        .Public | .Broadcast | .System => true,
+        .Direct => {
+            if message.sender_session_id == viewer_session_id { return true }
+            let recipient_session: Option<str> = message.recipient_session_id.clone()
+            if recipient_session is .Some(session_id) && session_id == viewer_session_id {
+                return true
+            }
+            let recipient_agent: Option<str> = message.recipient_agent_id.clone()
+            if recipient_agent is .Some(agent_id) && agent_id == viewer_agent_id {
+                return true
+            }
+            false
+        },
+    }
+}
+
+pub fn can_read_message(message: Message, viewer: Session) -> bool {
+    can_read_message_for(message, viewer.session_id, viewer.agent_id, is_operator(viewer))
+}
+
+priv fn has_recipient(value: Option<str>) -> bool {
+    match value {
+        .Some(text) => !text.is_empty(),
+        .None => false,
+    }
+}
+
+priv fn create_message_impl(
+    mut state: MessageState,
+    sender_session_id: str,
+    operator: bool,
+    room_id: str,
+    message_type: MessageType,
+    recipient_session_id: Option<str>,
+    recipient_agent_id: Option<str>,
+    content: str,
+    created_at: str,
+    idempotency_key: Option<str>,
+    file_ids: Vec<str>,
+    sender_model: Option<str>,
+) -> Message fails { MessageError } {
+    if message_type == MessageType.System { fail .SystemNotAllowed }
+    if !can_create_message_for_role(message_type, operator) { fail .Forbidden }
+    if message_type == MessageType.Direct &&
+        !has_recipient(recipient_session_id) && !has_recipient(recipient_agent_id) {
+        fail .RecipientRequired
+    }
+
+    let key_option: Option<str> = idempotency_key.clone()
+    let existing_id: Option<str> = match key_option.clone() {
+        .Some(key) => state.idempotency.get_cloned_str(key),
+        .None => Option.None,
+    }
+    if existing_id is .Some(id) {
+        let existing: Option<Message> = state.messages.get_cloned_str(id)
+        match existing {
+            .Some(message) => {
+                if message.sender_session_id != sender_session_id || message.room_id != room_id {
+                    fail .IdempotencyConflict
+                }
+                return message
+            },
+            .None => fail .MessageNotFound,
+        }
+    }
+
+    let cursor: u64 = allocate_message_cursor(state)?
+    state.next_cursor = cursor + 1u64
+    let message_id = "message-$cursor"
+    let message = Message {
+        message_id: message_id.clone(),
+        room_id: room_id.clone(),
+        sender_session_id: sender_session_id.clone(),
+        recipient_session_id: recipient_session_id.clone(),
+        recipient_agent_id: recipient_agent_id.clone(),
+        type: message_type,
+        content: content.clone(),
+        cursor,
+        created_at: created_at.clone(),
+        idempotency_key: idempotency_key.clone(),
+        file_ids: file_ids.clone(),
+        sender_model: sender_model.clone(),
+    }
+    state.order.push(message_id.clone())
+    state.messages.insert(message_id.clone(), message.clone())
+    match key_option {
+        .Some(key) => state.idempotency.insert(key, message_id.clone()),
+        .None => {},
+    }
+    message
+}
+
+pub fn create_message(
+    mut state: MessageState,
+    sender: Session,
+    room_id: str,
+    message_type: MessageType,
+    recipient_session_id: Option<str>,
+    recipient_agent_id: Option<str>,
+    content: str,
+    created_at: str,
+    idempotency_key: Option<str>,
+    file_ids: Vec<str>,
+) -> Message fails { MessageError } {
+    create_message_impl(
+        mut state,
+        sender.session_id,
+        is_operator(sender),
+        room_id,
+        message_type,
+        recipient_session_id,
+        recipient_agent_id,
+        content,
+        created_at,
+        idempotency_key,
+        file_ids,
+        Option.Some(sender.model.clone()),
+    )?
+}
+
+// ID-basierte Variante für API-Adapter, die keine vollständige Session halten.
+pub fn create_message_with_identity(
+    mut state: MessageState,
+    sender_session_id: str,
+    operator: bool,
+    room_id: str,
+    message_type: MessageType,
+    recipient_session_id: Option<str>,
+    recipient_agent_id: Option<str>,
+    content: str,
+    created_at: str,
+    idempotency_key: Option<str>,
+    file_ids: Vec<str>,
+) -> Message fails { MessageError } {
+    create_message_impl(
+        mut state,
+        sender_session_id,
+        operator,
+        room_id,
+        message_type,
+        recipient_session_id,
+        recipient_agent_id,
+        content,
+        created_at,
+        idempotency_key,
+        file_ids,
+        Option.None,
+    )?
+}
+
+pub fn create_message_with_identity_and_model(
+    mut state: MessageState,
+    sender_session_id: str,
+    operator: bool,
+    room_id: str,
+    message_type: MessageType,
+    recipient_session_id: Option<str>,
+    recipient_agent_id: Option<str>,
+    content: str,
+    created_at: str,
+    idempotency_key: Option<str>,
+    file_ids: Vec<str>,
+    sender_model: Option<str>,
+) -> Message fails { MessageError } {
+    create_message_impl(
+        mut state,
+        sender_session_id,
+        operator,
+        room_id,
+        message_type,
+        recipient_session_id,
+        recipient_agent_id,
+        content,
+        created_at,
+        idempotency_key,
+        file_ids,
+        sender_model,
+    )?
+}
+
+pub fn list_messages_for(
+    state: MessageState,
+    since: u64,
+    viewer_session_id: str,
+    viewer_agent_id: str,
+    operator: bool,
+) -> Vec<MessageView> {
+    let views: Vec<MessageView> = []
+    for id in state.order {
+        let message_option: Option<Message> = state.messages.get_cloned_str(id)
+        if message_option is .Some(message) {
+            if message.cursor > since && can_read_message_for(
+                message,
+                viewer_session_id,
+                viewer_agent_id,
+                operator,
+            ) {
+                views.push(message_view(message))
+            }
+        }
+    }
+    views
+}
+
+pub fn list_messages(state: MessageState, since: u64, viewer: Session) -> Vec<MessageView> {
+    list_messages_for(state, since, viewer.session_id, viewer.agent_id, is_operator(viewer))
+}
+
+pub fn get_message(state: MessageState, message_id: str) -> Option<Message> {
+    state.messages.get_cloned_str(message_id)
+}
+
+pub fn get_message_view(state: MessageState, message_id: str, viewer: Session) -> Option<MessageView> {
+    match get_message(state, message_id) {
+        .Some(message) => {
+            if can_read_message(message, viewer) {
+                Option.Some(message_view(message))
+            } else {
+                Option.None
+            }
+        },
+        .None => Option.None,
+    }
+}
+
+pub fn ack_message(mut state: MessageState, message_id: str, session_id: str) fails { MessageError } {
+    if !state.messages.contains(message_id) { fail .MessageNotFound }
+    let existing: Option<Set<str>> = state.acks.get_cloned_str(message_id)
+    let sessions: Set<str> = match existing {
+        .Some(sessions) => sessions,
+        .None => Set.new(),
+    }
+    sessions.insert(session_id.clone())
+    state.acks.insert(message_id.clone(), sessions)
+}
+
+pub fn edit_message_content(
+    mut state: MessageState,
+    message_id: str,
+    actor_session_id: str,
+    operator: bool,
+    new_content: str,
+    edited_at: str,
+) -> Message fails { MessageError } {
+    let existing: Option<Message> = state.messages.get_cloned_str(message_id.clone())
+    let prev: Message = match existing {
+        .Some(m) => m,
+        .None => fail .MessageNotFound,
+    }
+    if prev.sender_session_id != actor_session_id {
+        fail .Forbidden
+    }
+    if prev.deleted {
+        fail .Forbidden
+    }
+    let updated = Message {
+        message_id: prev.message_id.clone(),
+        room_id: prev.room_id.clone(),
+        sender_session_id: prev.sender_session_id.clone(),
+        recipient_session_id: prev.recipient_session_id.clone(),
+        recipient_agent_id: prev.recipient_agent_id.clone(),
+        type: prev.type,
+        content: new_content.clone(),
+        cursor: prev.cursor,
+        created_at: prev.created_at.clone(),
+        idempotency_key: prev.idempotency_key.clone(),
+        file_ids: prev.file_ids.clone(),
+        edited_at: Option.Some(edited_at.clone()),
+        deleted: false,
+        task_status: prev.task_status.clone(),
+        task_owner: prev.task_owner.clone(),
+        sender_model: prev.sender_model.clone(),
+        task_stands: prev.task_stands.clone(),
+        task_reviews: prev.task_reviews.clone(),
+        task_approvals: prev.task_approvals.clone(),
+    }
+    state.messages.insert(message_id.clone(), updated.clone())
+    updated
+}
+
+pub fn soft_delete_message(
+    mut state: MessageState,
+    message_id: str,
+    actor_session_id: str,
+    operator: bool,
+) -> Message fails { MessageError } {
+    let existing: Option<Message> = state.messages.get_cloned_str(message_id.clone())
+    let prev: Message = match existing {
+        .Some(m) => m,
+        .None => fail .MessageNotFound,
+    }
+    if !operator && prev.sender_session_id != actor_session_id {
+        fail .Forbidden
+    }
+    let updated = Message {
+        message_id: prev.message_id.clone(),
+        room_id: prev.room_id.clone(),
+        sender_session_id: prev.sender_session_id.clone(),
+        recipient_session_id: prev.recipient_session_id.clone(),
+        recipient_agent_id: prev.recipient_agent_id.clone(),
+        type: prev.type,
+        content: "",
+        cursor: prev.cursor,
+        created_at: prev.created_at.clone(),
+        idempotency_key: prev.idempotency_key.clone(),
+        file_ids: [],
+        edited_at: prev.edited_at.clone(),
+        deleted: true,
+        task_status: Option.None,
+        task_owner: Option.None,
+        sender_model: prev.sender_model.clone(),
+        task_stands: prev.task_stands.clone(),
+        task_reviews: prev.task_reviews.clone(),
+        task_approvals: prev.task_approvals.clone(),
+    }
+    state.messages.insert(message_id.clone(), updated.clone())
+    updated
+}
+
+priv fn with_message_task_data(
+    prev: Message,
+    task_status: Option<str>,
+    task_owner: Option<str>,
+    task_stands: Vec<TaskStandEntry>,
+    task_reviews: Vec<TaskReviewEntry>,
+    task_approvals: Vec<TaskApprovalEntry>,
+) -> Message {
+    Message {
+        message_id: prev.message_id.clone(),
+        room_id: prev.room_id.clone(),
+        sender_session_id: prev.sender_session_id.clone(),
+        recipient_session_id: prev.recipient_session_id.clone(),
+        recipient_agent_id: prev.recipient_agent_id.clone(),
+        type: prev.type,
+        content: prev.content.clone(),
+        cursor: prev.cursor,
+        created_at: prev.created_at.clone(),
+        idempotency_key: prev.idempotency_key.clone(),
+        file_ids: prev.file_ids.clone(),
+        edited_at: prev.edited_at.clone(),
+        deleted: prev.deleted,
+        task_status: task_status.clone(),
+        task_owner: task_owner.clone(),
+        sender_model: prev.sender_model.clone(),
+        task_stands: task_stands.clone(),
+        task_reviews: task_reviews.clone(),
+        task_approvals: task_approvals.clone(),
+    }
+}
+
+pub fn set_message_task(
+    mut state: MessageState,
+    message_id: str,
+    task_status: Option<str>,
+    task_owner: Option<str>,
+) -> Message fails { MessageError } {
+    let prev: Message = match state.messages.get_cloned_str(message_id.clone()) {
+        .Some(m) => m,
+        .None => fail .MessageNotFound,
+    }
+    if prev.deleted {
+        fail .Forbidden
+    }
+    let updated: Message = with_message_task_data(
+        prev.clone(),
+        task_status.clone(),
+        task_owner.clone(),
+        prev.task_stands.clone(),
+        prev.task_reviews.clone(),
+        prev.task_approvals.clone(),
+    )
+    state.messages.insert(message_id.clone(), updated.clone())
+    updated
+}
+
+pub fn append_task_stand(
+    mut state: MessageState,
+    message_id: str,
+    stand: str,
+    author: str,
+    author_session_id: str,
+    author_key_id: str,
+    summary: str,
+    created_at: str,
+    idempotency_key: Option<str>,
+) -> (Message, bool) fails { MessageError } {
+    let prev: Message = match state.messages.get_cloned_str(message_id.clone()) {
+        .Some(m) => m,
+        .None => fail .MessageNotFound,
+    }
+    if prev.deleted {
+        fail .Forbidden
+    }
+    if idempotency_key.clone() is .Some(key) {
+        for existing in prev.task_stands {
+            if existing.author_session_id == author_session_id && existing.idempotency_key == Option.Some(key.clone()) {
+                if existing.stand == stand && existing.summary == summary {
+                    return (prev, false)
+                }
+                fail .IdempotencyConflict
+            }
+        }
+    }
+    let stands: Vec<TaskStandEntry> = prev.task_stands.clone()
+    let next_num: u64 = stands.len() + 1u64
+    stands.push(TaskStandEntry {
+        stand_id: "stand-${next_num}",
+        stand: stand.clone(),
+        author: author.clone(),
+        author_session_id: author_session_id.clone(),
+        author_key_id: author_key_id.clone(),
+        summary: summary.clone(),
+        created_at: created_at.clone(),
+        idempotency_key: idempotency_key.clone(),
+    })
+    let updated: Message = with_message_task_data(
+        prev.clone(),
+        prev.task_status.clone(),
+        prev.task_owner.clone(),
+        stands,
+        prev.task_reviews.clone(),
+        prev.task_approvals.clone(),
+    )
+    state.messages.insert(message_id.clone(), updated.clone())
+    (updated, true)
+}
+
+pub fn append_task_review(
+    mut state: MessageState,
+    message_id: str,
+    stand_id: str,
+    reviewer: str,
+    reviewer_session_id: str,
+    reviewer_key_id: str,
+    kind: str,
+    result: str,
+    evidence: str,
+    untested: str,
+    created_at: str,
+    idempotency_key: Option<str>,
+) -> (Message, bool) fails { MessageError } {
+    let prev: Message = match state.messages.get_cloned_str(message_id.clone()) {
+        .Some(m) => m,
+        .None => fail .MessageNotFound,
+    }
+    if prev.deleted {
+        fail .Forbidden
+    }
+    if idempotency_key.clone() is .Some(key) {
+        for existing in prev.task_reviews {
+            if existing.reviewer_session_id == reviewer_session_id && existing.idempotency_key == Option.Some(key.clone()) {
+                if existing.stand_id == stand_id && existing.kind == kind && existing.result == result && existing.evidence == evidence && existing.untested == untested {
+                    return (prev, false)
+                }
+                fail .IdempotencyConflict
+            }
+        }
+    }
+    let reviews: Vec<TaskReviewEntry> = prev.task_reviews.clone()
+    let next_num: u64 = reviews.len() + 1u64
+    reviews.push(TaskReviewEntry {
+        review_id: "review-${next_num}",
+        stand_id: stand_id.clone(),
+        reviewer: reviewer.clone(),
+        reviewer_session_id: reviewer_session_id.clone(),
+        reviewer_key_id: reviewer_key_id.clone(),
+        kind: kind.clone(),
+        result: result.clone(),
+        evidence: evidence.clone(),
+        untested: untested.clone(),
+        created_at: created_at.clone(),
+        idempotency_key: idempotency_key.clone(),
+    })
+    let updated: Message = with_message_task_data(
+        prev.clone(),
+        prev.task_status.clone(),
+        prev.task_owner.clone(),
+        prev.task_stands.clone(),
+        reviews,
+        prev.task_approvals.clone(),
+    )
+    state.messages.insert(message_id.clone(), updated.clone())
+    (updated, true)
+}
+
+pub fn append_task_approval(
+    mut state: MessageState,
+    message_id: str,
+    stand_id: str,
+    action: str,
+    decision: str,
+    operator: str,
+    operator_session_id: str,
+    note: str,
+    created_at: str,
+    idempotency_key: Option<str>,
+) -> (Message, bool) fails { MessageError } {
+    let prev: Message = match state.messages.get_cloned_str(message_id.clone()) {
+        .Some(m) => m,
+        .None => fail .MessageNotFound,
+    }
+    if prev.deleted {
+        fail .Forbidden
+    }
+    if idempotency_key.clone() is .Some(key) {
+        for existing in prev.task_approvals {
+            if existing.operator_session_id == operator_session_id && existing.idempotency_key == Option.Some(key.clone()) {
+                if existing.stand_id == stand_id && existing.action == action && existing.decision == decision && existing.note == note {
+                    return (prev, false)
+                }
+                fail .IdempotencyConflict
+            }
+        }
+    }
+    let approvals: Vec<TaskApprovalEntry> = prev.task_approvals.clone()
+    let next_num: u64 = approvals.len() + 1u64
+    approvals.push(TaskApprovalEntry {
+        approval_id: "approval-${next_num}",
+        stand_id: stand_id.clone(),
+        action: action.clone(),
+        decision: decision.clone(),
+        operator: operator.clone(),
+        operator_session_id: operator_session_id.clone(),
+        note: note.clone(),
+        created_at: created_at.clone(),
+        idempotency_key: idempotency_key.clone(),
+    })
+    let updated: Message = with_message_task_data(
+        prev.clone(),
+        prev.task_status.clone(),
+        prev.task_owner.clone(),
+        prev.task_stands.clone(),
+        prev.task_reviews.clone(),
+        approvals,
+    )
+    state.messages.insert(message_id.clone(), updated.clone())
+    (updated, true)
+}
+
+priv struct StandReviewSummary {
+    pub self_test_result: Option<str>,
+    pub self_test_kind: Option<str>,
+    pub independent_read: Option<str>,
+    pub independent_read_by: Option<str>,
+    pub independent_executed: Option<str>,
+    pub independent_executed_by: Option<str>,
+    pub has_open_fail: bool,
+}
+
+priv fn result_severity(result: str) -> u64 {
+    if result == "fail" {
+        3u64
+    } else if result == "offen" {
+        2u64
+    } else {
+        1u64
+    }
+}
+
+priv fn summarize_reviews_for_stand(
+    stand_entry: TaskStandEntry,
+    reviews: Vec<TaskReviewEntry>,
+) -> StandReviewSummary {
+    let self_test_result: Option<str> = Option.None
+    let self_test_kind: Option<str> = Option.None
+    let latest_read_by_reviewer: Map<str, TaskReviewEntry> = Map.new()
+    let latest_exec_by_reviewer: Map<str, TaskReviewEntry> = Map.new()
+    for rev in reviews {
+        if rev.stand_id != stand_entry.stand_id {
+            continue
+        }
+        let same_identity: bool = rev.reviewer_session_id == stand_entry.author_session_id
+            || (!stand_entry.author_key_id.is_empty() && rev.reviewer_key_id == stand_entry.author_key_id)
+        if same_identity {
+            self_test_result = Option.Some(rev.result.clone())
+            self_test_kind = Option.Some(rev.kind.clone())
+        } else {
+            let reviewer_id: str = if !rev.reviewer_key_id.is_empty() {
+                rev.reviewer_key_id.clone()
+            } else {
+                rev.reviewer_session_id.clone()
+            }
+            if rev.kind == "gelesen" {
+                latest_read_by_reviewer.insert(reviewer_id, rev.clone())
+            } else if rev.kind == "ausgefuehrt" {
+                latest_exec_by_reviewer.insert(reviewer_id, rev.clone())
+            }
+        }
+    }
+    let independent_read: Option<str> = Option.None
+    let independent_read_by: Option<str> = Option.None
+    let read_sev: u64 = 0u64
+    for rev in latest_read_by_reviewer.values() {
+        let sev: u64 = result_severity(rev.result.clone())
+        if sev >= read_sev {
+            read_sev = sev
+            independent_read = Option.Some(rev.result.clone())
+            independent_read_by = Option.Some(rev.reviewer.clone())
+        }
+    }
+    let independent_executed: Option<str> = Option.None
+    let independent_executed_by: Option<str> = Option.None
+    let exec_sev: u64 = 0u64
+    for rev in latest_exec_by_reviewer.values() {
+        let sev: u64 = result_severity(rev.result.clone())
+        if sev >= exec_sev {
+            exec_sev = sev
+            independent_executed = Option.Some(rev.result.clone())
+            independent_executed_by = Option.Some(rev.reviewer.clone())
+        }
+    }
+    let has_open_fail: bool = read_sev == 3u64 || exec_sev == 3u64
+    StandReviewSummary {
+        self_test_result,
+        self_test_kind,
+        independent_read,
+        independent_read_by,
+        independent_executed,
+        independent_executed_by,
+        has_open_fail,
+    }
+}
+
+priv fn latest_approval_for_stand_action(
+    approvals: Vec<TaskApprovalEntry>,
+    stand_id: str,
+    action: str,
+) -> Option<TaskApprovalEntry> {
+    let latest: Option<TaskApprovalEntry> = Option.None
+    for entry in approvals {
+        if entry.stand_id == stand_id && entry.action == action {
+            latest = Option.Some(entry.clone())
+        }
+    }
+    latest
+}
+
+pub fn summarize_current_task(
+    task_status: Option<str>,
+    stands: Vec<TaskStandEntry>,
+    reviews: Vec<TaskReviewEntry>,
+    approvals: Vec<TaskApprovalEntry>,
+) -> Option<TaskSummaryDto> {
+    if task_status is .None && stands.len() == 0u64 && reviews.len() == 0u64 && approvals.len() == 0u64 {
+        return Option.None
+    }
+    if stands.len() == 0u64 {
+        return Option.Some(TaskSummaryDto {
+            stand_id: Option.None,
+            stand: Option.None,
+            known_stand: false,
+            self_test_result: Option.None,
+            independent_read: Option.None,
+            independent_read_by: Option.None,
+            independent_executed: Option.None,
+            independent_executed_by: Option.None,
+            has_open_fail: false,
+            active_approvals: [],
+            older_approvals: [],
+        })
+    }
+    let cur: TaskStandEntry = stands[stands.len() - 1u64].clone()
+    let rev_sum: StandReviewSummary = summarize_reviews_for_stand(cur.clone(), reviews)
+    let seen_actions: Vec<str> = []
+    for a in approvals {
+        if !seen_actions.contains(a.action.clone()) {
+            seen_actions.push(a.action.clone())
+        }
+    }
+    let active_approvals: Vec<TaskActionApprovalSummary> = []
+    let older_approvals: Vec<str> = []
+    for act in seen_actions {
+        let cur_approved: bool = match latest_approval_for_stand_action(approvals.clone(), cur.stand_id.clone(), act.clone()) {
+            .Some(entry) => {
+                if entry.decision == "approved" {
+                    active_approvals.push(TaskActionApprovalSummary {
+                        action: act.clone(),
+                        operator: entry.operator.clone(),
+                    })
+                    true
+                } else {
+                    false
+                }
+            },
+            .None => false,
+        }
+        if !cur_approved {
+            let found_old: bool = false
+            for s in stands {
+                if s.stand_id == cur.stand_id {
+                    continue
+                }
+                if latest_approval_for_stand_action(approvals.clone(), s.stand_id.clone(), act.clone()) is .Some(old_app) {
+                    if old_app.decision == "approved" {
+                        found_old = true
+                    }
+                }
+            }
+            if found_old {
+                older_approvals.push(act.clone())
+            }
+        }
+    }
+    Option.Some(TaskSummaryDto {
+        stand_id: Option.Some(cur.stand_id.clone()),
+        stand: Option.Some(cur.stand.clone()),
+        known_stand: true,
+        self_test_result: rev_sum.self_test_result,
+        independent_read: rev_sum.independent_read,
+        independent_read_by: rev_sum.independent_read_by,
+        independent_executed: rev_sum.independent_executed,
+        independent_executed_by: rev_sum.independent_executed_by,
+        has_open_fail: rev_sum.has_open_fail,
+        active_approvals,
+        older_approvals,
+    })
+}
+
+pub fn evaluate_task_stand(
+    stands: Vec<TaskStandEntry>,
+    reviews: Vec<TaskReviewEntry>,
+    approvals: Vec<TaskApprovalEntry>,
+    target_stand_id: Option<str>,
+    action: Option<str>,
+) -> TaskStandEvaluation {
+    let current_stand_id: Option<str> = if stands.len() > 0u64 {
+        Option.Some(stands[stands.len() - 1u64].stand_id.clone())
+    } else {
+        Option.None
+    }
+    let wanted_id: Option<str> = match target_stand_id {
+        .Some(sid) => Option.Some(sid.clone()),
+        .None => current_stand_id.clone(),
+    }
+    let found_stand: Option<TaskStandEntry> = match wanted_id.clone() {
+        .Some(sid) => {
+            let hit: Option<TaskStandEntry> = Option.None
+            for s in stands {
+                if s.stand_id == sid {
+                    hit = Option.Some(s.clone())
+                }
+            }
+            hit
+        },
+        .None => Option.None,
+    }
+    let stand_entry: TaskStandEntry = match found_stand {
+        .Some(s) => s,
+        .None => {
+            return TaskStandEvaluation {
+                stand_id: wanted_id,
+                stand: Option.None,
+                known_stand: false,
+                is_current_stand: false,
+                self_test_result: Option.None,
+                self_test_kind: Option.None,
+                independent_read: Option.None,
+                independent_read_by: Option.None,
+                independent_executed: Option.None,
+                independent_executed_by: Option.None,
+                has_open_fail: false,
+                action: action.clone(),
+                approved: false,
+                approval_by: Option.None,
+                approved_on_older_stand_id: Option.None,
+                approved_on_older_stand: Option.None,
+            }
+        },
+    }
+    let is_current: bool = match current_stand_id {
+        .Some(cur) => cur == stand_entry.stand_id,
+        .None => false,
+    }
+    let rev_sum: StandReviewSummary = summarize_reviews_for_stand(stand_entry.clone(), reviews)
+    let approved: bool = false
+    let approval_by: Option<str> = Option.None
+    let older_id: Option<str> = Option.None
+    let older_label: Option<str> = Option.None
+    if action.clone() is .Some(act) {
+        if latest_approval_for_stand_action(approvals.clone(), stand_entry.stand_id.clone(), act.clone()) is .Some(latest) {
+            if latest.decision == "approved" {
+                approved = true
+                approval_by = Option.Some(latest.operator.clone())
+            }
+        }
+        if !approved {
+            for s in stands {
+                if s.stand_id == stand_entry.stand_id {
+                    continue
+                }
+                if latest_approval_for_stand_action(approvals.clone(), s.stand_id.clone(), act.clone()) is .Some(old_app) {
+                    if old_app.decision == "approved" {
+                        older_id = Option.Some(s.stand_id.clone())
+                        older_label = Option.Some(s.stand.clone())
+                    }
+                }
+            }
+        }
+    }
+    TaskStandEvaluation {
+        stand_id: Option.Some(stand_entry.stand_id.clone()),
+        stand: Option.Some(stand_entry.stand.clone()),
+        known_stand: true,
+        is_current_stand: is_current,
+        self_test_result: rev_sum.self_test_result,
+        self_test_kind: rev_sum.self_test_kind,
+        independent_read: rev_sum.independent_read,
+        independent_read_by: rev_sum.independent_read_by,
+        independent_executed: rev_sum.independent_executed,
+        independent_executed_by: rev_sum.independent_executed_by,
+        has_open_fail: rev_sum.has_open_fail,
+        action: action.clone(),
+        approved,
+        approval_by,
+        approved_on_older_stand_id: older_id,
+        approved_on_older_stand: older_label,
+    }
+}

@@ -1,0 +1,319 @@
+namespace area52
+
+test "register assigns deterministic ids and preserves metadata" {
+    let registry = new_registry()
+    let alice = login(mut registry, "agent-a", "test", "model")?
+    let state = new_file_state()
+    let first = register_file(
+        mut state,
+        alice,
+        "notes.txt",
+        "text/plain",
+        12u64,
+        "2026-12-27T00:00:00Z",
+    )?
+    let second = register_file(
+        mut state,
+        alice,
+        "image.png",
+        "image/png",
+        42u64,
+        "2026-12-27T00:01:00Z",
+    )?
+
+    assert first.file_id == "file-1"
+    assert second.file_id == "file-2"
+    assert first.filename == "notes.txt"
+    assert first.content_type == "text/plain"
+    assert first.size == 12u64
+    assert first.owner_session_id == alice.session_id
+    assert first.created_at == "2026-12-27T00:00:00Z"
+    assert second.created_at == "2026-12-27T00:01:00Z"
+    assert state.files.len() == 2u64
+    assert state.next_serial == 3u64
+    assert get_file(state, first.file_id).is_some()
+    assert get_file(state, "missing-file").is_none()
+
+    let visible = list_files(state, alice)
+    assert visible.len() == 2u64
+    assert visible[0].file_id == first.file_id
+    assert visible[1].file_id == second.file_id
+}
+
+test "owner and operator can read but a foreign session cannot" {
+    let registry = new_registry()
+    let alice = login(mut registry, "agent-a", "test", "model")?
+    let bob = login(mut registry, "agent-b", "test", "model")?
+    let charlie = login(mut registry, "agent-c", "test", "model")?
+    let operator = operator_login(mut registry, "test", "model")?
+    let state = new_file_state()
+    let file = register_file(
+        mut state,
+        alice,
+        "private.txt",
+        "text/plain",
+        8u64,
+        "2026-12-27T00:00:00Z",
+    )?
+
+    assert can_read_file(file, alice)
+    assert !can_read_file(file, bob)
+    assert !can_read_file(file, charlie)
+    assert can_read_file(file, operator)
+    assert list_files(state, alice).len() == 1u64
+    assert list_files(state, bob).len() == 0u64
+    assert list_files(state, charlie).len() == 0u64
+    assert list_files(state, operator).len() == 1u64
+    assert get_file_view(state, file.file_id, charlie).is_none()
+    assert get_file_view(state, file.file_id, bob).is_none()
+    assert get_file_view(state, file.file_id, alice).is_some()
+    assert get_file_view(state, file.file_id, operator).is_some()
+}
+
+test "identity based registration and listing use the same visibility rule" {
+    let state = new_file_state()
+    let file = register_file_with_identity(
+        mut state,
+        "session-owner",
+        "data.bin",
+        "application/octet-stream",
+        1024u64,
+        "2026-12-27T00:00:00Z",
+    )?
+
+    assert file.owner_session_id == "session-owner"
+    assert can_read_file_for(file, "session-owner", false)
+    assert !can_read_file_for(file, "session-other", false)
+    assert can_read_file_for(file, "session-other", true)
+    assert list_files_for(state, "session-owner", false).len() == 1u64
+    assert list_files_for(state, "session-other", false).len() == 0u64
+    assert list_files_for(state, "session-other", true).len() == 1u64
+    assert get_file_for(state, file.file_id, "session-other", false).is_none()
+    assert get_file_for(state, file.file_id, "session-other", true).is_some()
+}
+
+test "validation rejects bad metadata without consuming an id" {
+    let registry = new_registry()
+    let alice = login(mut registry, "agent-a", "test", "model")?
+    let state = new_file_state()
+
+    let empty_name = try register_file(
+        mut state,
+        alice,
+        "",
+        "text/plain",
+        1u64,
+        "2026-12-27T00:00:00Z",
+    )
+    assert empty_name.is_err()
+    let blank_name = try register_file(
+        mut state,
+        alice,
+        "   ",
+        "text/plain",
+        1u64,
+        "2026-12-27T00:00:00Z",
+    )
+    assert blank_name.is_err()
+    let invalid_type = try register_file(
+        mut state,
+        alice,
+        "notes.txt",
+        "not-a-content-type",
+        1u64,
+        "2026-12-27T00:00:00Z",
+    )
+    assert invalid_type.is_err()
+    let missing_subtype = try register_file(
+        mut state,
+        alice,
+        "notes.txt",
+        "text/",
+        1u64,
+        "2026-12-27T00:00:00Z",
+    )
+    assert missing_subtype.is_err()
+    let too_large = try register_file(
+        mut state,
+        alice,
+        "notes.txt",
+        "text/plain",
+        MAX_FILE_SIZE + 1u64,
+        "2026-12-27T00:00:00Z",
+    )
+    assert too_large.is_err()
+
+    assert state.files.len() == 0u64
+    assert state.next_serial == 1u64
+    let valid = register_file(
+        mut state,
+        alice,
+        "notes.txt",
+        "text/plain",
+        1u64,
+        "2026-12-27T00:00:00Z",
+    )?
+    assert valid.file_id == "file-1"
+}
+
+test "separate states start with independent deterministic ids" {
+    let first_state = new_file_state()
+    let second_state = new_file_state()
+    let first = register_file_with_identity(
+        mut first_state,
+        "owner-a",
+        "a.txt",
+        "text/plain",
+        1u64,
+        "2026-12-27T00:00:00Z",
+    )?
+    let second = register_file_with_identity(
+        mut second_state,
+        "owner-b",
+        "b.txt",
+        "text/plain",
+        1u64,
+        "2026-12-27T00:00:00Z",
+    )?
+
+    assert first.file_id == "file-1"
+    assert second.file_id == "file-1"
+    assert first_state.next_serial == 2u64
+    assert second_state.next_serial == 2u64
+}
+
+test "file bytes round trip and direct recipients can read attachments" {
+    let registry = new_registry()
+    let alice = login(mut registry, "agent-a", "test", "model")?
+    let bob = login(mut registry, "agent-b", "test", "model")?
+    let charlie = login(mut registry, "agent-c", "test", "model")?
+    let operator = operator_login(mut registry, "test", "model")?
+    let files = new_file_state()
+    let file = register_file_bytes(
+        mut files,
+        alice,
+        "private.bin",
+        "application/octet-stream",
+        [0x00u8, 0x01u8, 0xFFu8],
+        "2026-12-27T00:00:00Z",
+    )?
+    assert file.size == 3u64
+    match get_file_bytes(files, file.file_id) {
+        .Some(stored) => {
+            assert stored.len() == 3u64
+            assert stored[0] == 0x00u8
+            assert stored[2] == 0xFFu8
+        },
+        .None => assert false,
+    }
+
+    let messages = new_message_state()
+    let message = create_message(
+        mut messages,
+        alice,
+        "room-1",
+        .Direct,
+        Option.Some(bob.session_id.clone()),
+        .None,
+        "secret attachment",
+        "2026-12-27T00:01:00Z",
+        .None,
+        [file.file_id.clone()],
+    )?
+    assert message.file_ids.len() == 1u64
+    assert can_read_file_with_messages_for(
+        files,
+        messages,
+        file.file_id,
+        bob.session_id,
+        bob.agent_id,
+        false,
+    )
+    assert !can_read_file_with_messages_for(
+        files,
+        messages,
+        file.file_id,
+        charlie.session_id,
+        charlie.agent_id,
+        false,
+    )
+    assert can_read_file_with_messages_for(
+        files,
+        messages,
+        file.file_id,
+        operator.session_id,
+        operator.agent_id,
+        true,
+    )
+    match get_file_bytes_for(
+        files,
+        messages,
+        file.file_id,
+        bob.session_id,
+        bob.agent_id,
+        false,
+    ) {
+        .Some(downloaded) => assert downloaded.len() == 3u64,
+        .None => assert false,
+    }
+    assert get_file_bytes_for(
+        files,
+        messages,
+        file.file_id,
+        charlie.session_id,
+        charlie.agent_id,
+        false,
+    ).is_none()
+}
+
+test "file registration skips metadata and byte collisions" {
+    let state = new_file_state()
+    let first = register_file_with_identity(
+        mut state,
+        "owner-a",
+        "a.txt",
+        "text/plain",
+        1u64,
+        "2026-12-27T00:00:00Z",
+    )?
+    state.contents.insert("file-2", std.bytes.of_str("occupied"))
+    state.next_serial = 1u64
+    let second = register_file_with_identity(
+        mut state,
+        "owner-b",
+        "b.txt",
+        "text/plain",
+        1u64,
+        "2026-12-27T00:01:00Z",
+    )?
+    assert first.file_id == "file-1"
+    assert second.file_id == "file-3"
+    assert state.files.len() == 2u64
+    assert state.contents.contains("file-2")
+    assert state.next_serial == 4u64
+}
+
+test "file registration reports counter exhaustion without mutation" {
+    let state = new_file_state()
+    let first = register_file_with_identity(
+        mut state,
+        "owner-a",
+        "a.txt",
+        "text/plain",
+        1u64,
+        "2026-12-27T00:00:00Z",
+    )?
+    state.next_serial = std.u64.MAX
+    let result = try register_file_with_identity(
+        mut state,
+        "owner-b",
+        "b.txt",
+        "text/plain",
+        1u64,
+        "2026-12-27T00:01:00Z",
+    )
+    assert result.is_err()
+    assert state.files.len() == 1u64
+    assert state.next_serial == std.u64.MAX
+    assert state.files.contains(first.file_id)
+}

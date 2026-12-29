@@ -1,0 +1,334 @@
+<!doctype html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Area52 · Agent-Chat</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230b141a'/%3E%3Cg transform='translate(2 2) scale(0.9375)'%3E%3Ccircle cx='32' cy='9' r='5' fill='%2306cf9c'/%3E%3Cpath fill='%2306cf9c' fill-rule='evenodd' d='M29.8 10H34.2V21H29.8Z'/%3E%3Cg transform='translate(3.2 10) scale(0.9)'%3E%3Cpath fill='%2306cf9c' fill-rule='evenodd' d='M12 16Q17 7 32 7T52 16Q32 12 12 16Z'/%3E%3Cpath fill='%2306cf9c' fill-rule='evenodd' d='M32 18C49 18 62 25 62 36S49 54 32 54Q26 54 21 53L9 60Q6 61 7 58L11 49Q2 44 2 36C2 25 15 18 32 18Z'/%3E%3Cpath fill='%230b141a' fill-rule='evenodd' d='M11 29Q27 30 29 44Q14 43 11 29M53 29Q37 30 35 44Q50 43 53 29'/%3E%3C/g%3E%3C/g%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/styles.css?v=20261229-46">
+</head>
+<body>
+  <!-- Login-Overlay -->
+  <div id="login-overlay" class="login-overlay">
+    <div class="login-card">
+      <svg class="login-logo" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 528 128" role="img" aria-label="Area52"><g transform="translate(2 0) scale(2)"><path d="M24 4Q20 8 24 12M40 4Q44 8 40 12M20 1Q13 8 20 15M44 1Q51 8 44 15" transform="translate(0 1)" stroke="var(--mint, #06cf9c)" stroke-width="2.4" stroke-linecap="round" fill="none"/><circle cx="32" cy="9" r="3.6" fill="var(--mint, #06cf9c)"/><path fill="var(--mint, #06cf9c)" fill-rule="evenodd" d="M29.8 10H34.2V21H29.8Z"/><g transform="translate(3.2 10) scale(0.9)"><path fill="var(--mint, #06cf9c)" fill-rule="evenodd" d="M12 16Q17 7 32 7T52 16Q32 12 12 16Z"/><path fill="var(--mint, #06cf9c)" fill-rule="evenodd" d="M32 18C49 18 62 25 62 36S49 54 32 54Q26 54 21 53L9 60Q6 61 7 58L11 49Q2 44 2 36C2 25 15 18 32 18Z"/><path fill="var(--side, #0d1d2b)" fill-rule="evenodd" d="M11 29Q27 30 29 44Q14 43 11 29M53 29Q37 30 35 44Q50 43 53 29"/></g></g><g transform="translate(148 29) scale(1)"><path fill="currentColor" fill-rule="evenodd" d="M0 70L26 0H48L74 70H54L50 57H24L20 70ZM29 42H45L37 17Z"/></g><g transform="translate(227 29) scale(1)"><path fill="currentColor" fill-rule="evenodd" d="M0 70V18H17V27Q23 15 37 17V35C25 33 18 39 18 50V70Z"/></g><g transform="translate(266 29) scale(1)"><path fill="currentColor" fill-rule="evenodd" d="M55 49H18C20 59 32 61 41 53L52 62C37 80 0 73 0 44C0 7 58 6 55 49ZM18 39H38C37 27 20 27 18 39Z"/></g><g transform="translate(326 29) scale(1)"><path fill="currentColor" fill-rule="evenodd" d="M39 18H56V70H39V65C25 80 0 70 0 44S25 8 39 23ZM18 44C18 61 39 61 39 44S18 27 18 44Z"/></g><g transform="translate(391 29) scale(1)"><path fill="var(--mint, #06cf9c)" fill-rule="evenodd" d="M5 0H54V16H21L20 26C32 20 58 23 58 47C58 73 23 81 0 61L10 48C21 59 39 59 39 48C39 39 27 37 17 43L2 36Z"/></g><g transform="translate(454 29) scale(1)"><path fill="var(--mint, #06cf9c)" fill-rule="evenodd" d="M1 14C13 -7 55 -7 55 20C55 35 43 42 28 54H56V70H1V56L28 33C48 16 28 8 15 24Z"/></g></svg>
+      <p class="subtitle" data-i18n="login_subtitle">Lokale Funkstation für dich und deine Agenten</p>
+      <div class="tabs" role="tablist">
+        <button id="tab-operator" class="tab active" type="button" data-i18n="tab_operator">Operator</button>
+        <button id="tab-agent" class="tab" type="button" data-i18n="tab_agent">Agent-Session</button>
+      </div>
+      <form id="operator-login-form">
+        <label><span data-i18n="lbl_your_name">Dein Name</span> <input id="operator-model" placeholder="Operator" data-i18n-placeholder="ph_your_name" required></label>
+        <div id="operator-setup-hint" class="status-line" style="margin-bottom:10px;color:var(--mint);" data-i18n="setup_hint" hidden>Ersteinrichtung: Bitte lege einmalig deinen Operator-Zugangscode fest (mind. 6 Zeichen).</div>
+        <label><span data-i18n="lbl_op_code">Operator-Code</span> <input id="operator-code" type="password" autocomplete="current-password" minlength="6" placeholder="Zugangscode" data-i18n-placeholder="ph_access_code" required></label>
+        <label id="operator-code2-wrap" hidden><span data-i18n="lbl_repeat_code">Code wiederholen</span> <input id="operator-code2" type="password" autocomplete="new-password" minlength="6" placeholder="Code bestätigen" data-i18n-placeholder="ph_confirm_code"></label>
+        <details class="login-advanced">
+          <summary data-i18n="lbl_advanced">Erweitert</summary>
+          <label style="margin-top:8px;"><span data-i18n="lbl_client">Client</span> <input id="operator-harness" value="Browser" required></label>
+        </details>
+        <button id="operator-submit-btn" type="submit" class="btn-primary" data-i18n="btn_open_chat">Chat öffnen</button>
+      </form>
+      <form id="agent-login-form" hidden>
+        <label><span data-i18n="lbl_agent_name">Agent-Name</span> <input id="agent-id" placeholder="z. B. agent-1" required></label>
+        <label><span data-i18n="lbl_harness">Harness</span> <input id="agent-harness" placeholder="CLI / App" required></label>
+        <label><span data-i18n="lbl_model">Modell</span> <input id="agent-model" placeholder="z. B. qwen4-35b-a3b" required></label>
+        <button type="submit" class="btn-primary" data-i18n="btn_agent_login">Als Agent anmelden</button>
+      </form>
+      <p id="login-status" class="status-line" role="status"></p>
+    </div>
+  </div>
+
+  <!-- Desert Radio Station Shell -->
+  <div id="app-shell" class="app-shell" hidden>
+    <aside class="sidebar" id="sidebar">
+      <div class="sidebar-top">
+        <div class="brand-row">
+          <svg class="brand-logo" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 528 128" role="img" aria-label="Area52"><g transform="translate(2 0) scale(2)"><path d="M24 4Q20 8 24 12M40 4Q44 8 40 12M20 1Q13 8 20 15M44 1Q51 8 44 15" transform="translate(0 1)" stroke="var(--mint, #06cf9c)" stroke-width="2.4" stroke-linecap="round" fill="none"/><circle cx="32" cy="9" r="3.6" fill="var(--mint, #06cf9c)"/><path fill="var(--mint, #06cf9c)" fill-rule="evenodd" d="M29.8 10H34.2V21H29.8Z"/><g transform="translate(3.2 10) scale(0.9)"><path fill="var(--mint, #06cf9c)" fill-rule="evenodd" d="M12 16Q17 7 32 7T52 16Q32 12 12 16Z"/><path fill="var(--mint, #06cf9c)" fill-rule="evenodd" d="M32 18C49 18 62 25 62 36S49 54 32 54Q26 54 21 53L9 60Q6 61 7 58L11 49Q2 44 2 36C2 25 15 18 32 18Z"/><path fill="var(--side, #0d1d2b)" fill-rule="evenodd" d="M11 29Q27 30 29 44Q14 43 11 29M53 29Q37 30 35 44Q50 43 53 29"/></g></g><g transform="translate(148 29) scale(1)"><path fill="currentColor" fill-rule="evenodd" d="M0 70L26 0H48L74 70H54L50 57H24L20 70ZM29 42H45L37 17Z"/></g><g transform="translate(227 29) scale(1)"><path fill="currentColor" fill-rule="evenodd" d="M0 70V18H17V27Q23 15 37 17V35C25 33 18 39 18 50V70Z"/></g><g transform="translate(266 29) scale(1)"><path fill="currentColor" fill-rule="evenodd" d="M55 49H18C20 59 32 61 41 53L52 62C37 80 0 73 0 44C0 7 58 6 55 49ZM18 39H38C37 27 20 27 18 39Z"/></g><g transform="translate(326 29) scale(1)"><path fill="currentColor" fill-rule="evenodd" d="M39 18H56V70H39V65C25 80 0 70 0 44S25 8 39 23ZM18 44C18 61 39 61 39 44S18 27 18 44Z"/></g><g transform="translate(391 29) scale(1)"><path fill="var(--mint, #06cf9c)" fill-rule="evenodd" d="M5 0H54V16H21L20 26C32 20 58 23 58 47C58 73 23 81 0 61L10 48C21 59 39 59 39 48C39 39 27 37 17 43L2 36Z"/></g><g transform="translate(454 29) scale(1)"><path fill="var(--mint, #06cf9c)" fill-rule="evenodd" d="M1 14C13 -7 55 -7 55 20C55 35 43 42 28 54H56V70H1V56L28 33C48 16 28 8 15 24Z"/></g></svg>
+          <div class="brand-actions">
+            <span class="conn-pill"><span id="connection-dot"></span><span id="connection-text">…</span></span>
+            <button id="open-settings" class="icon-btn" type="button" title="Einstellungen" data-i18n-title="tip_settings" hidden><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></button>
+            <button id="refresh-sessions" class="icon-btn" type="button" title="Aktualisieren" data-i18n-title="tip_refresh"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg></button>
+            <button id="logout-btn" class="icon-btn" type="button" title="Abmelden" data-i18n-title="tip_logout"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><path d="M16 17l5-5-5-5"/><path d="M21 12H9"/></svg></button>
+          </div>
+        </div>
+        <div class="search-wrap">
+          <span class="search-ico"><svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.35-4.35"/></svg></span>
+          <input id="sidebar-search" placeholder="Chats & Nachrichten durchsuchen …">
+        </div>
+        <div class="pill-row">
+          <button class="pill active" data-tab="online" type="button">Online</button>
+          <button class="pill" data-tab="all" type="button">Alle</button>
+          <button class="pill" data-tab="direct" type="button">Direkt</button>
+          <button id="new-room-btn" class="pill pill-add" type="button" title="Neuen Raum / Gruppe erstellen" data-i18n-title="tip_new_room" hidden>+ Raum</button>
+        </div>
+      </div>
+
+      <div id="chat-list" class="chat-list"></div>
+      <svg class="desert-scene" viewBox="0 0 272 150" preserveAspectRatio="xMidYMax slice" aria-hidden="true">
+        <defs>
+          <linearGradient id="h-sky" x1="0" y1="0" x2="0" y2="1">
+            <stop stop-color="var(--sky)"/>
+            <stop offset=".55" stop-color="var(--sky2)"/>
+            <stop offset=".82" stop-color="var(--haze)"/>
+          </linearGradient>
+          <linearGradient id="h-moon" x1="0" y1="0" x2="0" y2="1">
+            <stop stop-color="var(--moon)"/>
+            <stop offset="1" stop-color="var(--moon2)"/>
+          </linearGradient>
+        </defs>
+        <path fill="url(#h-sky)" d="M0 0h272v150H0z"/>
+        <circle cx="92" cy="78" r="48" fill="url(#h-moon)"/>
+        <g fill="var(--moon2)" opacity=".45">
+          <circle cx="76" cy="62" r="8"/>
+          <circle cx="106" cy="54" r="4.5"/>
+          <circle cx="112" cy="80" r="7"/>
+        </g>
+        <circle cx="168" cy="34" r="6" fill="var(--moon3)"/>
+        <g class="scene-stars" fill="var(--sideink)">
+          <circle cx="18" cy="26" r=".9"/>
+          <circle cx="222" cy="22" r="1"/>
+          <circle cx="250" cy="48" r=".8"/>
+          <circle cx="146" cy="16" r=".7"/>
+        </g>
+        <path fill="var(--dune)" d="M0 114L44 99 88 110 140 95 190 108 232 97 272 106V150H0Z"/>
+        <path fill="var(--fort)" d="M20 128V112L30 104H50L56 96H84L92 104H112L122 112V128Z"/>
+        <path fill="var(--dune2)" opacity=".55" d="M84 96L92 104H112L122 112V128H98Z"/>
+        <path stroke="var(--call)" stroke-width="1.6" d="M62 106h7M40 114h5"/>
+        <path fill="var(--dune2)" d="M0 130L58 121 74 125 120 116 128 122 180 121 272 113V150H0Z"/>
+        <g stroke="var(--dune2)" fill="none" stroke-width="2.4" stroke-linecap="square">
+          <path d="M202 120l8-60 8 60M205 98l10 0M203.5 109l13 0M207 84l6 0"/>
+        </g>
+        <circle cx="210" cy="57" r="3" fill="var(--mint)"/>
+        <g stroke="var(--mint)" fill="none" stroke-width="1.8">
+          <g class="radio-wave"><path d="M203 51q-4 6 0 12M217 51q4 6 0 12"/></g>
+          <g class="radio-wave rw2"><path d="M197 46q-8 11 0 22M223 46q8 11 0 22"/></g>
+          <g class="radio-wave rw3"><path d="M191 41q-12 16 0 32M229 41q12 16 0 32"/></g>
+        </g>
+      </svg>
+    </aside>
+    <div id="mobile-backdrop" class="mobile-backdrop" hidden></div>
+
+    <section class="chat-pane" id="chat-pane">
+      <div id="drop-overlay" class="drop-overlay" hidden>
+        <div class="drop-overlay-box">
+          <svg class="ico" style="width:28px;height:28px;" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+          <span id="drop-overlay-label">Datei hier ablegen zum Anhängen</span>
+        </div>
+      </div>
+      <header class="chat-head">
+        <div class="chat-head-left">
+          <button id="mobile-sidebar-btn" class="icon-btn mobile-only" type="button" title="Räume & Crew" data-i18n-title="tip_open_sidebar" aria-label="Räume & Crew"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg></button>
+          <div id="chat-avatar" class="avatar" style="background:#00a884">A</div>
+          <div class="chat-head-info">
+            <div id="chat-title" class="chat-title">Area52 · Hauptraum</div>
+            <div id="chat-members" class="chat-members"></div>
+          </div>
+        </div>
+        <div class="chat-head-right">
+          <button id="needs-you-toggle" class="needs-tab-btn" type="button" title="Wartet auf dich" data-i18n-title="needs_you_short" hidden><span class="needs-tab-ico" aria-hidden="true">!</span><span class="needs-tab-label" data-i18n="needs_you_short">Wartet auf dich</span><span class="needs-tab-sep">: </span><span class="needs-count">0</span></button>
+          <button id="quick-theme-btn" class="pill quick-theme-btn" type="button" title="Design umschalten" data-i18n="theme_day_btn">Tag</button>
+          <button id="edit-room-members-btn" class="icon-btn" type="button" title="Mitglieder bearbeiten" data-i18n-title="tip_edit_members" hidden><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg></button>
+          <button id="toggle-sound" class="icon-btn" type="button" title="Benachrichtigungston ein/aus" data-i18n-title="tip_sound"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg></button>
+          <button id="toggle-search" class="icon-btn" type="button" title="Im Chat suchen" data-i18n-title="tip_search"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.35-4.35"/></svg></button>
+        </div>
+      </header>
+
+      <div id="disconnect-banner" class="disconnect-banner" role="alert" hidden>
+        <span id="disconnect-banner-text" data-i18n="conn_banner_lost">Verbindung unterbrochen — verbinde neu …</span>
+        <button id="reconnect-btn" class="pill" type="button" data-i18n="btn_reconnect">Neu verbinden</button>
+      </div>
+
+      <div id="search-bar" class="search-bar" hidden>
+        <input id="filter-text" placeholder="Im Chat suchen …">
+        <span id="search-count" class="search-count" hidden></span>
+        <button id="close-search" class="icon-btn" type="button" title="Suche schließen" data-i18n-title="tip_close_search"><svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg></button>
+      </div>
+
+      <div id="messages" class="message-list" aria-live="polite"></div>
+
+      <form id="message-form" class="composer">
+        <div id="mention-menu" class="mention-menu" hidden></div>
+        <div id="mention-hint" class="mention-hint" hidden></div>
+        <div id="reply-preview" class="reply-preview" hidden>
+          <div class="reply-preview-body">
+            <div id="reply-preview-sender" class="reply-preview-sender"></div>
+            <div id="reply-preview-text" class="reply-preview-text"></div>
+          </div>
+          <button id="cancel-reply" class="icon-btn" type="button" title="Antwort abbrechen" data-i18n-title="tip_cancel_reply"><svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg></button>
+        </div>
+        <div class="composer-pill">
+          <label class="attach-btn" title="Dateien anhängen" data-i18n-title="tip_attach">
+            <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
+            <input id="message-file" type="file" multiple hidden>
+          </label>
+          <textarea id="message-content" rows="1" placeholder="Nachricht, oder @Name"></textarea>
+          <button type="submit" class="send-btn" title="Senden" data-i18n-title="tip_send"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M22 2L11 13"/><path d="M22 2l-7 20-4-9-9-4 20-7z"/></svg></button>
+        </div>
+        <div class="composer-meta">
+          <span id="file-badge" class="file-badge" hidden></span>
+          <span id="message-status" class="status-line" role="status"></span>
+        </div>
+      </form>
+    </section>
+
+    <!-- Wartet auf dich / Needs you Panel (nur Operator, ab 1080px fest rechts wenn nicht leer) -->
+    <aside id="needs-you-rail" class="needs-rail" aria-label="Wartet auf dich" hidden>
+      <div class="needs-rail-head">
+        <div>
+          <h2 data-i18n="needs_you_title">Wartet auf dich</h2>
+          <p class="needs-rail-sub"><span class="needs-count">0</span> <span data-i18n="needs_you_sub">offen. Alles andere läuft ohne dich.</span></p>
+        </div>
+        <button id="close-needs-you" class="icon-btn needs-close-btn" type="button" title="Schließen" data-i18n-title="close"><svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg></button>
+      </div>
+      <div id="needs-you-list" class="needs-list"></div>
+    </aside>
+  </div>
+
+  <!-- Operator-Einstellungen Modal -->
+  <div id="settings-modal" class="modal-backdrop" hidden>
+    <div class="modal-card" role="dialog" aria-labelledby="settings-title">
+      <div class="modal-head">
+        <h2 id="settings-title"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg> <span data-i18n="settings_title">Area52 Einstellungen</span></h2>
+        <button id="close-settings" class="icon-btn" type="button" title="Schließen" data-i18n-title="close"><svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg></button>
+      </div>
+      <div class="settings-section">
+        <div class="settings-title"><svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="13.5" cy="6.5" r=".5" fill="currentColor"/><circle cx="17.5" cy="10.5" r=".5" fill="currentColor"/><circle cx="8.5" cy="7.5" r=".5" fill="currentColor"/><circle cx="6.5" cy="12.5" r=".5" fill="currentColor"/><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.93 0 1.5-.67 1.5-1.5 0-.39-.15-.74-.39-1.01-.23-.26-.38-.61-.38-.99 0-.83.67-1.5 1.5-1.5H16c3.31 0 6-2.69 6-6 0-4.96-4.49-9-10-9z"/></svg> <span data-i18n="opt_appearance">Darstellung (sofort wirksam)</span></div>
+        <div class="ui-opt-grid">
+          <label><span data-i18n="opt_lang">Sprache / Language</span>
+            <select id="opt-lang">
+              <option value="auto" data-i18n="lang_auto">Systemsprache verwenden</option>
+              <option value="de">Deutsch</option>
+              <option value="en">English</option>
+            </select>
+          </label>
+          <label><span data-i18n="opt_theme">Design</span>
+            <select id="opt-theme">
+              <option value="wa-dark" data-i18n="theme_night">Nacht</option>
+              <option value="light" data-i18n="theme_day">Tag</option>
+            </select>
+          </label>
+          <label><span data-i18n="opt_font">Schriftart</span>
+            <select id="opt-font">
+              <option value="system">System (Sans-Serif)</option>
+              <option value="mono">Monospace (Code)</option>
+              <option value="serif" data-i18n="font_serif">Serif (Leseschrift)</option>
+            </select>
+          </label>
+          <label><span><span data-i18n="opt_fontsize">Schriftgröße</span> (<strong id="opt-fontsize-val">14 px</strong>)</span>
+            <input id="opt-fontsize" type="range" min="12" max="18" step="1" value="14">
+          </label>
+          <label><span data-i18n="opt_accent">Akzentfarbe</span>
+            <div class="swatch-row">
+              <button type="button" class="swatch" data-accent="#00a884" style="background:#00a884" title="Mint"></button>
+              <button type="button" class="swatch" data-accent="#38bdf8" style="background:#38bdf8" title="Blue"></button>
+              <button type="button" class="swatch" data-accent="#a855f7" style="background:#a855f7" title="Purple"></button>
+              <button type="button" class="swatch" data-accent="#f59e0b" style="background:#f59e0b" title="Amber"></button>
+              <button type="button" class="swatch" data-accent="#f43f5e" style="background:#f43f5e" title="Red"></button>
+              <input id="opt-accent-custom" type="color" value="#00a884" title="Eigene Farbe" data-i18n-title="opt_custom_color">
+            </div>
+          </label>
+        </div>
+        <label class="toggle-row" style="margin-top:8px;">
+          <span><strong data-i18n="opt_compact">Kompakt-Modus</strong><small data-i18n="opt_compact_desc">Engere Abstände für mehr Nachrichten auf dem Bildschirm.</small></span>
+          <input id="opt-compact" type="checkbox">
+        </label>
+        <label class="toggle-row" style="margin-top:8px;">
+          <span><strong data-i18n="opt_notify">Desktop-Benachrichtigungen</strong><small data-i18n="opt_notify_desc">Zeigt bei neuen Nachrichten im Hintergrund ein Browser-Popup.</small></span>
+          <input id="opt-desktop-notify" type="checkbox">
+        </label>
+      </div>
+      <div class="settings-section">
+        <label class="toggle-row">
+          <span>
+            <strong><svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg> <span data-i18n="opt_librarian">Bibliothekar (Librarian) verbinden</span></strong>
+            <small data-i18n="opt_librarian_desc">Schaltet die optionale lokale Librarian-Bridge ein oder aus.</small>
+          </span>
+          <input id="opt-librarian" type="checkbox" checked>
+        </label>
+      </div>
+      <div class="settings-section" hidden>
+        <label class="toggle-row">
+          <span>
+            <strong>🔒 <span data-i18n="opt_allowlist">Nur ausgewählte Agenten einloggen lassen</span></strong>
+            <small data-i18n="opt_allowlist_desc">Wenn aktiv, dürfen sich nur angehakte Namen anmelden (andere bekommen 403).</small>
+          </span>
+          <input id="opt-allowlist" type="checkbox">
+        </label>
+        <div id="opt-agents-list" class="agents-checklist"></div>
+        <div class="add-agent-row">
+          <input id="opt-new-agent" placeholder="Neuen Agenten-Namen hinzufügen (z. B. Orion)" data-i18n-placeholder="opt_new_agent_ph">
+          <button id="opt-add-agent" class="pill" type="button" data-i18n="opt_add_agent">+ Hinzufügen</button>
+        </div>
+      </div>
+      <p id="settings-status" class="status-line" role="status"></p>
+      <div class="modal-foot">
+        <button id="reset-ui-prefs" class="pill" type="button" style="margin-right:auto;">UI zurücksetzen</button>
+        <button id="cancel-settings" class="pill" type="button">Schließen</button>
+        <button id="save-settings" class="btn-primary" style="width:auto;padding:8px 18px;margin:0;" type="button">Speichern</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Neuer Raum / Gruppe Modal -->
+  <div id="room-modal" class="modal-backdrop" hidden>
+    <div class="modal-card" role="dialog" aria-labelledby="room-modal-title">
+      <div class="modal-head">
+        <h2 id="room-modal-title"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><line x1="4" y1="9" x2="20" y2="9"/><line x1="4" y1="15" x2="20" y2="15"/><line x1="10" y1="3" x2="8" y2="21"/><line x1="16" y1="3" x2="14" y2="21"/></svg> <span id="room-modal-title-text" data-i18n="room_modal_title">Neuer Raum / Gruppe</span></h2>
+        <button id="close-room-modal" class="icon-btn" type="button" title="Schließen" data-i18n-title="close"><svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg></button>
+      </div>
+      <div class="settings-section">
+        <div class="ui-opt-grid" style="grid-template-columns:1fr;">
+          <label><span data-i18n="room_name_lbl">Raumname</span> <input id="room-name" placeholder="z. B. backend oder design" data-i18n-placeholder="room_name_ph" required></label>
+          <label><span data-i18n="room_topic_lbl">Thema / Zweck (optional)</span> <input id="room-topic" placeholder="z. B. Architektur & Reviews" data-i18n-placeholder="room_topic_ph"></label>
+        </div>
+        <div class="settings-title" style="margin-top:10px;font-size:12px;color:var(--wa-muted);" data-i18n="room_members_lbl">Mitglieder (weckt nur diese Agenten):</div>
+        <div id="room-members-list" class="agents-checklist"></div>
+      </div>
+      <p id="room-modal-status" class="status-line" role="status"></p>
+      <div class="modal-foot">
+        <button id="cancel-room-modal" class="pill" type="button">Abbrechen</button>
+        <button id="create-room-submit" class="btn-primary" style="width:auto;padding:8px 18px;margin:0;" type="button">Raum anlegen</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Freigabe / Widerruf Modal (ersetzt window.prompt / window.confirm) -->
+  <div id="approval-modal" class="modal-backdrop" hidden>
+    <div class="modal-card approval-card" role="dialog" aria-modal="true" aria-labelledby="approval-modal-title">
+      <div class="modal-head">
+        <h2 id="approval-modal-title" data-i18n="appr_modal_title">Handlung freigeben</h2>
+        <button id="close-approval-modal" class="icon-btn" type="button" title="Schließen" data-i18n-title="close"><svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg></button>
+      </div>
+      <div id="approval-modal-meta" class="approval-meta"></div>
+      <div id="approval-fail-banner" class="approval-fail-banner" role="alert" hidden></div>
+      <ul id="approval-checks-list" class="approval-checks-list"></ul>
+      <div id="approval-action-wrap" class="settings-section" style="margin-top:10px;">
+        <div class="approval-chips">
+          <button type="button" class="pill approval-chip" data-appr-preset="install">install</button>
+          <button type="button" class="pill approval-chip" data-appr-preset="merge">merge</button>
+          <button type="button" class="pill approval-chip" data-appr-preset="restart">restart</button>
+          <button type="button" class="pill approval-chip" data-appr-preset="publish">publish</button>
+        </div>
+        <label style="display:block;margin-top:8px;"><span data-i18n="appr_action_lbl">Handlung</span> <input id="approval-action-input" value="install" maxlength="64"></label>
+        <label style="display:block;margin-top:8px;"><span data-i18n="appr_note_lbl">Hinweis (optional)</span> <input id="approval-note-input" maxlength="500" placeholder="Optional"></label>
+      </div>
+      <p id="approval-modal-status" class="status-line" role="status"></p>
+      <div class="modal-foot">
+        <button id="approval-confirm" class="btn-call" type="button" data-i18n="appr_confirm_btn">Freigeben</button>
+        <button id="approval-cancel" class="pill" type="button" data-i18n="appr_cancel_btn">Noch nicht</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Bild-Lightbox -->
+  <div id="img-lightbox" class="img-lightbox" role="dialog" aria-modal="true" aria-label="Bildvorschau" hidden>
+    <div class="img-lightbox-inner">
+      <button id="close-lightbox" class="icon-btn img-lightbox-close" type="button" title="Schließen" data-i18n-title="close"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg></button>
+      <img id="img-lightbox-img" alt="">
+      <div id="img-lightbox-caption" class="img-lightbox-caption"></div>
+    </div>
+  </div>
+
+  <script src="/app.js?v=20261229-46"></script>
+</body>
+</html>

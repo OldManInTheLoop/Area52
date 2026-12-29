@@ -1,0 +1,422 @@
+namespace area52
+
+// std.sys.MemFs is a native host layer in Blood 0.0.25. These tests use its
+// owned, pure counterpart std.test.MemFs so the VM executes no host effects.
+
+test "missing file loads an empty state" {
+    let fs = std.test.MemFs.new()
+    let state = load_state_from_memfs(fs, "/missing.json")?
+    assert state.schema_version == SCHEMA_VERSION
+    assert state.next_serial == 1u64
+    assert state.next_cursor == 1u64
+    assert state.sessions.len() == 0u64
+    assert state.messages.len() == 0u64
+}
+
+test "state round trip preserves sessions messages and cursors" {
+    let fs = std.test.MemFs.new()
+    let state = PersistenceState {
+        schema_version: SCHEMA_VERSION,
+        next_serial: 2u64,
+        next_cursor: 2u64,
+        sessions: [
+            PersistedSession {
+                session_id: "session-1",
+                agent_id: "agent-1",
+                username: "agent-1",
+                harness: "test",
+                model: "model-1",
+                avatar: PersistedAvatar { color: "#2a9d8f", label: "agent-1" },
+                online: true,
+            },
+        ],
+        messages: [
+            PersistedMessage {
+                message_id: "message-1",
+                room_id: "room-1",
+                sender_session_id: "session-1",
+                recipient_session_id: .None,
+                recipient_agent_id: .None,
+                message_type: "public",
+                content: "hello",
+                cursor: 1u64,
+                created_at: "2026-12-27T00:00:00Z",
+                idempotency_key: .Some("idempotency-1"),
+                file_ids: ["file-1"],
+            },
+        ],
+    }
+    save_state_to_memfs(mut fs, "/area52.json", state)?
+    let loaded = load_state_from_memfs(fs, "/area52.json")?
+    assert loaded.schema_version == SCHEMA_VERSION
+    assert loaded.next_serial == 2u64
+    assert loaded.next_cursor == 2u64
+    assert loaded.sessions.len() == 1u64
+    assert loaded.sessions[0].session_id == "session-1"
+    assert loaded.sessions[0].avatar.color == "#2a9d8f"
+    assert loaded.messages.len() == 1u64
+    assert loaded.messages[0].message_id == "message-1"
+    assert loaded.messages[0].cursor == 1u64
+    assert loaded.messages[0].created_at == "2026-12-27T00:00:00Z"
+    assert loaded.messages[0].idempotency_key.is_some()
+    assert loaded.messages[0].file_ids.len() == 1u64
+    let encoded = std.test.MemFs.read_text(fs, "/area52.json")?
+    assert !encoded.contains("token")
+}
+
+test "malformed JSON is rejected in memory" {
+    let fs = std.test.MemFs.new()
+    std.test.MemFs.write(
+        mut fs,
+        "/bad.json",
+        std.bytes.of_str(r#"{"schema_version":1,"#),
+    )?
+    let result: Option<PersistenceState> = try load_state_from_memfs(fs, "/bad.json")
+    assert result.is_none()
+}
+
+test "unknown schema version is rejected" {
+    let fs = std.test.MemFs.new()
+    std.test.MemFs.write(
+        mut fs,
+        "/unknown.json",
+        std.bytes.of_str(
+            r#"{"schema_version":99,"next_serial":1,"next_cursor":1,"sessions":[],"messages":[]}"#,
+        ),
+    )?
+    let result: Option<PersistenceState> = try load_state_from_memfs(fs, "/unknown.json")
+    assert result.is_none()
+}
+
+test "wrong JSON field type is rejected as a schema error" {
+    let fs = std.test.MemFs.new()
+    std.test.MemFs.write(
+        mut fs,
+        "/wrong-type.json",
+        std.bytes.of_str(
+            r#"{"schema_version":1,"next_serial":"one","next_cursor":1,"sessions":[],"messages":[]}"#,
+        ),
+    )?
+    let result: Option<PersistenceState> = try load_state_from_memfs(fs, "/wrong-type.json")
+    assert result.is_none()
+}
+
+test "invalid counters are rejected as a schema error" {
+    let fs = std.test.MemFs.new()
+    std.test.MemFs.write(
+        mut fs,
+        "/invalid-counter.json",
+        std.bytes.of_str(
+            r#"{"schema_version":1,"next_serial":0,"next_cursor":1,"sessions":[],"messages":[]}"#,
+        ),
+    )?
+    let result: Option<PersistenceState> = try load_state_from_memfs(fs, "/invalid-counter.json")
+    assert result.is_none()
+}
+
+test "runtime states round trip files idempotency and acknowledgements" {
+    let fs = std.test.MemFs.new()
+    let registry = new_registry()
+    let alice = login(mut registry, "agent-a", "test", "model")?
+    let bob = login(mut registry, "agent-b", "test", "model")?
+    let messages = new_message_state()
+    let files = new_file_state()
+    let file = register_file_bytes_with_identity(
+        mut files,
+        alice.session_id.clone(),
+        "private.bin",
+        "application/octet-stream",
+        [0x00u8, 0x01u8, 0xFFu8],
+        "2026-12-27T00:00:00Z",
+    )?
+    let message = create_message_with_identity(
+        mut messages,
+        alice.session_id.clone(),
+        false,
+        "room-1",
+        .Direct,
+        Option.Some(bob.session_id.clone()),
+        .None,
+        "secret attachment",
+        "2026-12-27T00:01:00Z",
+        Option.Some("idempotency-1"),
+        [file.file_id.clone()],
+    )?
+    ack_message(mut messages, message.message_id.clone(), alice.session_id.clone())?
+
+    let persisted = persistence_from_states(registry, messages, files)
+    assert persisted.files.len() == 1u64
+    assert persisted.idempotency.len() == 1u64
+    assert persisted.acks.len() == 1u64
+    assert persisted.next_file_serial == 2u64
+    save_state_to_memfs(mut fs, "/area52.json", persisted)?
+    assert !std.test.MemFs.exists(fs, "/area52.json.tmp")?
+
+    let loaded = load_state_from_memfs(fs, "/area52.json")?
+    let restored = restore_states(loaded)?
+    assert restored.registry.sessions.len() == 2u64
+    assert restored.messages.messages.len() == 1u64
+    assert restored.messages.idempotency.contains("idempotency-1")
+    assert restored.messages.acks.contains(message.message_id)
+    assert restored.files.files.contains(file.file_id)
+    assert restored.files.contents.len() == 0u64
+    let encoded = std.test.MemFs.read_text(fs, "/area52.json")?
+    assert !encoded.contains("token")
+}
+
+test "legacy json without file indexes loads empty indexes" {
+    let fs = std.test.MemFs.new()
+    std.test.MemFs.write(
+        mut fs,
+        "/legacy.json",
+        std.bytes.of_str(
+            r#"{"schema_version":1,"next_serial":1,"next_cursor":1,"sessions":[],"messages":[]}"#,
+        ),
+    )?
+    let loaded = load_state_from_memfs(fs, "/legacy.json")?
+    assert loaded.next_file_serial == 1u64
+    assert loaded.files.len() == 0u64
+    assert loaded.idempotency.len() == 0u64
+    assert loaded.acks.len() == 0u64
+}
+
+test "file bytes use separate memfs paths and reject traversal" {
+    let fs = std.test.MemFs.new()
+    save_file_bytes_to_memfs(
+        mut fs,
+        "/data",
+        "file-1",
+        [0x00u8, 0x01u8, 0xFFu8],
+    )?
+    let loaded = load_file_bytes_from_memfs(fs, "/data", "file-1")?
+    assert loaded.is_some()
+    match loaded {
+        .Some(bytes) => {
+            assert bytes.len() == 3u64
+            assert bytes[0] == 0x00u8
+            assert bytes[2] == 0xFFu8
+        },
+        .None => assert false,
+    }
+    assert load_file_bytes_from_memfs(fs, "/data", "file-999")?.is_none()
+    let invalid: Option<()> = try save_file_bytes_to_memfs(
+        mut fs,
+        "/data",
+        "../escape",
+        [0x01u8],
+    )
+    assert invalid.is_none()
+}
+
+test "file byte publication refuses to replace an existing object" {
+    let fs = std.test.MemFs.new()
+    save_file_bytes_to_memfs(
+        mut fs,
+        "/data",
+        "file-1",
+        [0x00u8, 0x01u8],
+    )?
+    let collision: Option<()> = try save_file_bytes_to_memfs(
+        mut fs,
+        "/data",
+        "file-1",
+        [0xFFu8],
+    )
+    assert collision.is_none()
+    let loaded = load_file_bytes_from_memfs(fs, "/data", "file-1")?
+    match loaded {
+        .Some(bytes) => {
+            assert bytes.len() == 2u64
+            assert bytes[0] == 0x00u8
+            assert bytes[1] == 0x01u8
+        },
+        .None => assert false,
+    }
+    assert !std.test.MemFs.exists(fs, "/data/files/file-1.tmp")?
+}
+
+test "restored file bytes are loaded from separate storage" {
+    let fs = std.test.MemFs.new()
+    let registry = new_registry()
+    let owner = login(mut registry, "agent-a", "test", "model")?
+    let messages = new_message_state()
+    let files = new_file_state()
+    let file = register_file_bytes_with_identity(
+        mut files,
+        owner.session_id.clone(),
+        "private.bin",
+        "application/octet-stream",
+        [0x00u8, 0x01u8, 0xFFu8],
+        "2026-12-27T00:00:00Z",
+    )?
+    let persisted = persistence_from_states(registry, messages, files)
+    save_state_to_memfs(mut fs, "/area52.json", persisted)?
+    save_file_bytes_to_memfs(
+        mut fs,
+        "/data",
+        file.file_id.clone(),
+        [0x00u8, 0x01u8, 0xFFu8],
+    )?
+    let loaded = load_state_from_memfs(fs, "/area52.json")?
+    let metadata = restore_states(loaded)?
+    let restored: RestoredState = restore_file_bytes_from_memfs(
+        fs,
+        move metadata,
+        "/data",
+    )?
+    let bytes = get_file_bytes(restored.files, file.file_id.clone())
+    match bytes {
+        .Some(value) => {
+            assert value.len() == 3u64
+            assert value[0] == 0x00u8
+            assert value[2] == 0xFFu8
+        },
+        .None => assert false,
+    }
+    for session in restored.registry.sessions.values() {
+        assert !session.online
+    }
+}
+
+test "restore rejects missing and wrong-sized file bytes" {
+    let fs = std.test.MemFs.new()
+    let registry = new_registry()
+    let owner = login(mut registry, "agent-a", "test", "model")?
+    let messages = new_message_state()
+    let files = new_file_state()
+    let file = register_file_bytes_with_identity(
+        mut files,
+        owner.session_id.clone(),
+        "private.bin",
+        "application/octet-stream",
+        [0x00u8, 0x01u8],
+        "2026-12-27T00:00:00Z",
+    )?
+    let persisted = persistence_from_states(registry, messages, files)
+    save_state_to_memfs(mut fs, "/area52.json", persisted)?
+    let loaded = load_state_from_memfs(fs, "/area52.json")?
+    let missing = restore_states(loaded)?
+    let missing_result: Option<RestoredState> = try restore_file_bytes_from_memfs(
+        fs,
+        move missing,
+        "/data",
+    )
+    assert missing_result.is_none()
+
+    let loaded = load_state_from_memfs(fs, "/area52.json")?
+    let wrong_size = restore_states(loaded)?
+    save_file_bytes_to_memfs(
+        mut fs,
+        "/data",
+        file.file_id.clone(),
+        [0xFFu8],
+    )?
+    let wrong_size_result: Option<RestoredState> = try restore_file_bytes_from_memfs(
+        fs,
+        move wrong_size,
+        "/data",
+    )
+    assert wrong_size_result.is_none()
+}
+
+test "rooms loader defaults only on missing file and fails closed on empty or corrupt json" {
+    let fs = std.test.MemFs.new()
+    // Fehlend -> Standardwerte
+    let missing = load_area52_rooms_from_memfs(fs, "/area52_rooms.json")?
+    assert missing.next_room_serial == 2u64
+    assert missing.rooms.is_empty()
+
+    // Leer -> Fehler (fail closed)
+    std.test.MemFs.write(mut fs, "/empty_rooms.json", std.bytes.of_str("   "))?
+    let empty_res: Option<PersistedRooms> = try load_area52_rooms_from_memfs(fs, "/empty_rooms.json")
+    assert empty_res.is_none()
+
+    // Abgeschnitten / kaputtes JSON -> Fehler (fail closed)
+    std.test.MemFs.write(mut fs, "/trunc_rooms.json", std.bytes.of_str("{\"next_room_serial\": 5, \"rooms\": ["))?
+    let trunc_res: Option<PersistedRooms> = try load_area52_rooms_from_memfs(fs, "/trunc_rooms.json")
+    assert trunc_res.is_none()
+
+    // Ungültiges UTF-8 -> Fehler (fail closed)
+    std.test.MemFs.write(mut fs, "/badutf8_rooms.json", [0xFFu8, 0xFEu8])?
+    let utf8_res: Option<PersistedRooms> = try load_area52_rooms_from_memfs(fs, "/badutf8_rooms.json")
+    assert utf8_res.is_none()
+
+    // Gültiges JSON mit falschem Schema ({} oder falsche Feldnamen) -> Fehler (fail closed)
+    std.test.MemFs.write(mut fs, "/wrong_rooms.json", std.bytes.of_str("{\"room_list\":[]}"))?
+    let wrong_res: Option<PersistedRooms> = try load_area52_rooms_from_memfs(fs, "/wrong_rooms.json")
+    assert wrong_res.is_none()
+    std.test.MemFs.write(mut fs, "/emptyobj_rooms.json", std.bytes.of_str("{}"))?
+    let emptyobj_res: Option<PersistedRooms> = try load_area52_rooms_from_memfs(fs, "/emptyobj_rooms.json")
+    assert emptyobj_res.is_none()
+}
+
+test "settings loader defaults only on missing file and fails closed on empty or corrupt json" {
+    let fs = std.test.MemFs.new()
+    // Fehlend -> Standardwerte
+    let missing = load_area52_settings_from_memfs(fs, "/area52_settings.json")?
+    assert !missing.allowlist_enabled
+    assert missing.librarian_enabled
+
+    // Leer -> Fehler (darf Freigabeliste nie still abschalten)
+    std.test.MemFs.write(mut fs, "/empty_settings.json", std.bytes.of_str(""))?
+    let empty_res: Option<Area52Settings> = try load_area52_settings_from_memfs(fs, "/empty_settings.json")
+    assert empty_res.is_none()
+
+    // Abgeschnittenes JSON -> Fehler
+    std.test.MemFs.write(mut fs, "/trunc_settings.json", std.bytes.of_str("{\"allowlist_enabled\": true"))?
+    let trunc_res: Option<Area52Settings> = try load_area52_settings_from_memfs(fs, "/trunc_settings.json")
+    assert trunc_res.is_none()
+
+    // Ungültiges UTF-8 -> Fehler
+    std.test.MemFs.write(mut fs, "/badutf8_settings.json", [0xC3u8, 0x28u8])?
+    let utf8_res: Option<Area52Settings> = try load_area52_settings_from_memfs(fs, "/badutf8_settings.json")
+    assert utf8_res.is_none()
+
+    // Leeres JSON-Objekt {} ohne Pflichtfelder -> Fehler (darf Freigabeliste nie still abschalten)
+    std.test.MemFs.write(mut fs, "/emptyobj_settings.json", std.bytes.of_str("{}"))?
+    let emptyobj_res: Option<Area52Settings> = try load_area52_settings_from_memfs(fs, "/emptyobj_settings.json")
+    assert emptyobj_res.is_none()
+}
+
+test "next_safe_room_serial skips room ids still referenced by messages when rooms file is missing" {
+    let default_rooms = default_area52_rooms()
+    let msgs: Vec<Message> = [
+        Message {
+            message_id: "message-1",
+            room_id: "room-1",
+            sender_session_id: "session-1",
+            recipient_session_id: Option.None,
+            recipient_agent_id: Option.None,
+            type: MessageType.Public,
+            content: "public",
+            cursor: 1u64,
+            created_at: "2026-12-29T00:00:00Z",
+            idempotency_key: Option.None,
+            file_ids: [],
+            edited_at: Option.None,
+            deleted: false,
+            task_status: Option.None,
+            task_owner: Option.None,
+            sender_model: Option.None,
+        },
+        Message {
+            message_id: "message-2",
+            room_id: "room-5",
+            sender_session_id: "session-1",
+            recipient_session_id: Option.None,
+            recipient_agent_id: Option.None,
+            type: MessageType.Public,
+            content: "old secret room 5",
+            cursor: 2u64,
+            created_at: "2026-12-29T00:00:01Z",
+            idempotency_key: Option.None,
+            file_ids: [],
+            edited_at: Option.None,
+            deleted: false,
+            task_status: Option.None,
+            task_owner: Option.None,
+            sender_model: Option.None,
+        },
+    ]
+    assert next_safe_room_serial(default_rooms, msgs) == 6u64
+}

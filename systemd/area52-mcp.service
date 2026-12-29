@@ -1,0 +1,14 @@
+[Unit]
+Description=Area52 MCP-Server (:8085/mcp) für Antigravity, Claude Code, Codex & Qwen Code
+After=area52.service
+Wants=area52.service
+
+[Service]
+Type=simple
+WorkingDirectory=<AREA52_DIR>
+ExecStart=/usr/bin/python3 <AREA52_DIR>/tools/area52_mcp.py --port 8085
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

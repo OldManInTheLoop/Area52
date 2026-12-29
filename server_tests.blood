@@ -1,0 +1,1690 @@
+namespace area52
+
+fn response_text(response: http.Response) -> str {
+    std.bytes.to_str(response.body.as_bytes()) ?? ""
+}
+
+fn seed_agent(
+    mut registry: Registry,
+    mut tokens: Map<str, TokenRecord>,
+    token: str,
+    agent_id: str,
+) -> LoginResponse fails { ApiError } {
+    open_session_with_token(mut registry, mut tokens, token, LoginRequest {
+        agent_id: agent_id.clone(),
+        harness: "test",
+        model: "model",
+    })?
+}
+
+fn seed_operator(
+    mut registry: Registry,
+    mut tokens: Map<str, TokenRecord>,
+    token: str,
+) -> OperatorLoginResponse fails { ApiError } {
+    open_operator_with_token(mut registry, mut tokens, token, OperatorLoginRequest {
+        harness: "test",
+        model: "model",
+    })?
+}
+
+fn vm_request(method: http.Method, target: str, headers: str, body: str) -> http.Request {
+    vm_request_bytes(method, target, headers, std.bytes.of_str(body))
+}
+
+fn vm_request_bytes(method: http.Method, target: str, headers: str, body: Vec<u8>) -> http.Request {
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(
+        http.method_name(method).len() + target.len() + headers.len() + body.len() + 66u64
+    )
+    rx.push_str(http.method_name(method))
+    rx.push_byte(' ')
+    rx.push_str(target)
+    rx.push_str(" HTTP/1.1\r\nHost: localhost\r\n")
+    rx.push_str(headers)
+    if body.len() > 0u64 {
+        rx.push_str("Content-Length: ")
+        rx.push_u64(body.len())
+        rx.push_str("\r\n")
+    }
+    rx.push_str("\r\n")
+    if body.len() > 0u64 {
+        rx.push_bytes(body)
+    }
+    let scan: u64 = 0u64
+    let parsed: http.Parsed = http.next_request(rx.view_of(), mut scan, rx.len())
+    match parsed {
+        .Whole { req: wire } => http.Request.from_wire(wire, move rx),
+        _ => {
+            assert false
+            synthetic_vm_request()
+        },
+    }
+}
+
+test "health responds without authentication" {
+    let registry: Registry = new_registry()
+    let tokens: Map<str, TokenRecord> = Map.new()
+    let messages: MessageState = new_message_state()
+    let files: FileState = new_file_state()
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let router: http.Router = area52_router()?
+        let request: http.Request = vm_request(http.Method.Get, "/v1/health", "", "")
+        let response: http.Response = local_dispatch_area52(router, mut registry, mut tokens, mut messages, mut files, mut request)
+        assert response.status == 200u16
+        let health: HealthResponse = std.json.decode<HealthResponse>(response_text(response))?
+        assert health.status == "ok"
+        assert health.service == "area52"
+    }
+}
+
+test "login issues a bearer token that can read sessions" {
+    let registry: Registry = new_registry()
+    let tokens: Map<str, TokenRecord> = Map.new()
+    let messages: MessageState = new_message_state()
+    let files: FileState = new_file_state()
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let router: http.Router = area52_router()?
+        let login_request: http.Request = vm_request(
+            http.Method.Post,
+            "/v1/sessions/login",
+            "Content-Type: application/json\r\n",
+            "{\"agent_id\":\"agent-a\",\"harness\":\"OpenCode\",\"model\":\"model-a\"}",
+        )
+        let login: http.Response = local_dispatch_area52(router, mut registry, mut tokens, mut messages, mut files, mut login_request)
+        assert login.status == 201u16
+        let payload: LoginResponse = std.json.decode<LoginResponse>(response_text(login))?
+        assert payload.session.username == "agent-1"
+        assert payload.session.session_id == "session-1"
+        assert payload.session.harness == "OpenCode"
+        assert payload.session.model == "model-a"
+        assert payload.token.len() == 64u64
+        assert payload.scopes.contains("sessions.read")
+
+        let sessions_request: http.Request = vm_request(
+            http.Method.Get,
+            "/v1/sessions",
+            "Authorization: Bearer ${payload.token}\r\n",
+            "",
+        )
+        let sessions: http.Response = local_dispatch_area52(router, mut registry, mut tokens, mut messages, mut files, mut sessions_request)
+        assert sessions.status == 200u16
+        let body: SessionsResponse = std.json.decode<SessionsResponse>(response_text(sessions))?
+        assert body.sessions.len() == 1u64
+        assert body.sessions[0].username == "agent-1"
+    }
+}
+
+test "sessions reject missing and invalid bearer tokens" {
+    let registry: Registry = new_registry()
+    let tokens: Map<str, TokenRecord> = Map.new()
+    let messages: MessageState = new_message_state()
+    let files: FileState = new_file_state()
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let router: http.Router = area52_router()?
+        let missing_request: http.Request = vm_request(http.Method.Get, "/v1/sessions", "", "")
+        let missing: http.Response = local_dispatch_area52(router, mut registry, mut tokens, mut messages, mut files, mut missing_request)
+        assert missing.status == 401u16
+        let invalid_request: http.Request = vm_request(
+            http.Method.Get,
+            "/v1/sessions",
+            "Authorization: Bearer wrong\r\n",
+            "",
+        )
+        let invalid: http.Response = local_dispatch_area52(router, mut registry, mut tokens, mut messages, mut files, mut invalid_request)
+        assert invalid.status == 401u16
+    }
+}
+
+test "login rejects an empty identity field" {
+    let registry: Registry = new_registry()
+    let tokens: Map<str, TokenRecord> = Map.new()
+    let messages: MessageState = new_message_state()
+    let files: FileState = new_file_state()
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let router: http.Router = area52_router()?
+        let request: http.Request = vm_request(
+            http.Method.Post,
+            "/v1/sessions/login",
+            "Content-Type: application/json\r\n",
+            "{\"agent_id\":\"\",\"harness\":\"OpenCode\",\"model\":\"model-a\"}",
+        )
+        let response: http.Response = local_dispatch_area52(router, mut registry, mut tokens, mut messages, mut files, mut request)
+        assert response.status == 400u16
+    }
+}
+
+test "pure memory api starts with an empty session list" {
+    let registry: Registry = new_registry()
+    let sessions: Vec<SessionView> = list_sessions_with_state(registry)
+    assert sessions.len() == 0u64
+}
+
+test "fixed random is available in the VM" {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let random: Vec<u8> = std.sys.Random.bytes(32u64)?
+        assert random.len() == 32u64
+    }
+}
+
+@skip("native-only host-effect probe")
+test "inline mutex can hold a registry in the VM" {
+    let registry: std.sync.Mutex<Registry> = std.sync.Mutex.new<Registry>(new_registry())
+    let initial: u64 = registry.with(|mut r: Registry| r.sessions.len())
+    assert initial == 0u64
+    let _ = std.sync.Mutex.into_inner<Registry>(move registry)
+}
+
+priv layer VmHttpApp: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/v1/health", 0u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if req.route_id() == 0u32 {
+            http.Response.json(200u16, HealthResponse { status: "ok", service: "area52" })
+        } else {
+            http.Response.status_json(404u16)
+        }
+    }
+}
+
+test "http call is available in the VM" {
+    provide { VmHttpApp } {
+        let response: http.Response = local_call(http.Method.Get, "/v1/health")
+        assert response.status == 200u16
+    }
+}
+
+@skip("native-only host-effect probe")
+test "atomic counter is available in the VM" {
+    let counter: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(42u64)
+    assert std.sync.Atomic.load(counter, std.sync.Ordering.Acquire) == 42u64
+    let _ = std.sync.Atomic.into_inner<u64>(move counter)
+}
+
+test "compile app is available in the VM" {
+    provide { VmHttpApp } {
+        let _ = http.compile_app()?
+    }
+}
+
+test "response json is available in the VM" {
+    let response: http.Response = http.Response.json(200u16, HealthResponse { status: "ok", service: "area52" })
+    assert response.status == 200u16
+}
+
+test "bytes buffer is available in the VM" {
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    rx.push_str("GET /v1/health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    assert rx.len() > 0u64
+}
+
+test "text show is available in the VM" {
+    let text: str = std.text.show(42u64)
+    assert text.len() > 0u64
+}
+
+test "manual http parse and dispatch are available in the VM" {
+    provide { VmHttpApp } {
+        let router: http.Router = http.compile_app()?
+        let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+        rx.push_str("GET /v1/health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        let scan: u64 = 0u64
+        let parsed: http.Parsed = http.next_request(rx.view_of(), mut scan, 1024u64)
+        match parsed {
+            .Whole { req: wire } => {
+                let request: http.Request = http.Request.from_wire(wire, move rx)
+                let response: http.Response = local_dispatch(router, mut request)
+                assert response.status == 200u16
+            }
+            _ => assert false,
+        }
+    }
+}
+
+priv fn synthetic_vm_request() -> http.Request {
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    rx.push_str("GET /v1/health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    let empty: std.bytes.Span = std.bytes.Span { off: 0u32, len: 0u32 }
+    let target: std.bytes.Span = std.bytes.Span { off: 4u32, len: 10u32 }
+    let head: http.RequestHead = http.RequestHead {
+        method: http.Method.Get,
+        target,
+        path_len: 10u32,
+        minor: 1u8,
+        headers: empty,
+        header_count: 0u32,
+        content_length: 0u64,
+        chunked: false,
+        keep_alive: true,
+    }
+    http.Request.from_wire(http.WireRequest { head, body: empty }, move rx)
+}
+
+test "http request from wire is available in the VM" {
+    let request: http.Request = synthetic_vm_request()
+    assert request.head.method == http.Method.Get
+    assert request.head.target.len == 10u32
+}
+
+test "http parser is available in the VM" {
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    rx.push_str("GET /v1/health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    let scan: u64 = 0u64
+    let parsed: http.Parsed = http.next_request(rx.view_of(), mut scan, 1024u64)
+    assert parsed is .Whole { .. }
+}
+
+test "http dispatch with a synthetic request is available in the VM" {
+    provide { VmHttpApp } {
+        let router: http.Router = http.compile_app()?
+        let request: http.Request = synthetic_vm_request()
+        let response: http.Response = local_dispatch(router, mut request)
+        assert response.status == 200u16
+    }
+}
+
+test "http path bytes are available in the VM" {
+    let request: http.Request = synthetic_vm_request()
+    let path: [u8] = request.path()
+    assert path.len() == 10u64
+}
+
+test "empty router match is available in the VM" {
+    let builder: http.RouterBuilder = http.RouterBuilder.new()
+    let router: http.Router = builder.compile()?
+    let spans: [http.ParamSpan; 16] = [http.ParamSpan { off: 0u32, len: 0u32 }; 16]
+    assert router.match_bytes(http.Method.Get, b"/v1/health", mut spans) is http.MatchResult.NotFound
+}
+
+test "static router match is available in the VM" {
+    provide { VmHttpApp } {
+        let router: http.Router = http.compile_app()?
+        let spans: [http.ParamSpan; 16] = [http.ParamSpan { off: 0u32, len: 0u32 }; 16]
+        assert router.match_bytes(http.Method.Get, b"/v1/health", mut spans) is http.MatchResult.Found { index: 0u64, .. }
+    }
+}
+
+test "app handle is available in the VM" {
+    provide { VmHttpApp } {
+        let request: http.Request = synthetic_vm_request()
+        let response: http.Response = http.App.handle(mut request)
+        assert response.status == 404u16
+    }
+}
+
+test "dispatch with an empty router is available in the VM" {
+    provide { VmHttpApp } {
+        let builder: http.RouterBuilder = http.RouterBuilder.new()
+        let router: http.Router = builder.compile()?
+        let request: http.Request = synthetic_vm_request()
+        let response: http.Response = local_dispatch(router, mut request)
+        assert response.status == 404u16
+    }
+}
+
+test "router route pattern is available in the VM" {
+    provide { VmHttpApp } {
+        let router: http.Router = http.compile_app()?
+        let pattern: Option<view str> = router.route_pattern(0u32)
+        assert pattern is .Some { .. }
+    }
+}
+
+test "request pattern push is available in the VM" {
+    provide { VmHttpApp } {
+        let router: http.Router = http.compile_app()?
+        let request: http.Request = synthetic_vm_request()
+        let pattern: Option<view str> = router.route_pattern(0u32)
+        match pattern {
+            .Some(value) => request.pattern.push(value),
+            .None => assert false,
+        }
+        assert request.pattern.len() == 10u64
+    }
+}
+
+test "unmatched response is available in the VM" {
+    let request: http.Request = synthetic_vm_request()
+    request.match_status = 404u16
+    request.route_id = http.NO_ROUTE
+    let response: Option<http.Response> = http.unmatched_response(request)
+    assert response is .Some { .. }
+}
+
+test "request path router match is available in the VM" {
+    provide { VmHttpApp } {
+        let router: http.Router = http.compile_app()?
+        let request: http.Request = synthetic_vm_request()
+        let spans: [http.ParamSpan; 16] = [http.ParamSpan { off: 0u32, len: 0u32 }; 16]
+        let path: [u8] = http.path_bytes(request.rx.view_of(), request.head)
+        assert router.match_bytes(request.head.method, path, mut spans) is http.MatchResult.Found { index: 0u64, .. }
+    }
+}
+
+test "request param clear is available in the VM" {
+    let request: http.Request = synthetic_vm_request()
+    request.params[0] = std.bytes.Span { off: 4u32, len: 10u32 }
+    request.params[0] = std.bytes.Span { off: 0u32, len: 0u32 }
+    assert request.params[0].len == 0u32
+}
+
+test "request text clear is available in the VM" {
+    let request: http.Request = synthetic_vm_request()
+    request.pattern = "/v1/health"
+    request.pattern = ""
+    assert request.pattern.len() == 0u64
+}
+
+@skip("native-only host-effect probe")
+test "cell counter is available in the VM" {
+    let counter: std.cell.Cell<u64> = std.cell.Cell.new<u64>(42u64)
+    assert std.cell.Cell.get(counter) == 42u64
+    std.cell.Cell.set(counter, 43u64)
+    assert std.cell.Cell.get(counter) == 43u64
+    let _ = std.cell.Cell.into_inner<u64>(move counter)
+}
+
+priv service VmMoveState {
+    fn put(value: u64)
+    fn get() -> u64
+}
+
+test "message create uses room timestamps and rejects conflicting idempotency" {
+    let registry: Registry = new_registry()
+    let tokens: Map<str, TokenRecord> = Map.new()
+    let messages: MessageState = new_message_state()
+    let files: FileState = new_file_state()
+    let alice: LoginResponse = seed_agent(mut registry, mut tokens, "alice-token", "agent-a")?
+    let _bob: LoginResponse = seed_agent(mut registry, mut tokens, "bob-token", "agent-b")?
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let router: http.Router = area52_router()?
+        let body: str = "{\"type\":\"public\",\"content\":\"hello\",\"idempotency_key\":\"retry-1\"}"
+        let create_request: http.Request = vm_request(
+            http.Method.Post,
+            "/v1/messages",
+            "Authorization: Bearer alice-token\r\nContent-Type: application/json\r\n",
+            body,
+        )
+        let created_response: http.Response = local_dispatch_area52(
+            router, mut registry, mut tokens, mut messages, mut files, mut create_request,
+        )
+        assert created_response.status == 201u16
+        let created: MessageResponse = std.json.decode<MessageResponse>(response_text(created_response))?
+        assert created.message.message_id == "message-1"
+        assert created.message.room_id == "room-1"
+        assert created.message.type == "public"
+        assert created.message.created_at == "1970-01-01T00:00:00Z"
+        assert created.message.content == "hello"
+
+        let retry_request: http.Request = vm_request(
+            http.Method.Post,
+            "/v1/messages",
+            "Authorization: Bearer alice-token\r\nContent-Type: application/json\r\n",
+            body,
+        )
+        let retry_response: http.Response = local_dispatch_area52(
+            router, mut registry, mut tokens, mut messages, mut files, mut retry_request,
+        )
+        assert retry_response.status == 201u16
+        let retry: MessageResponse = std.json.decode<MessageResponse>(response_text(retry_response))?
+        assert retry.message.message_id == created.message.message_id
+        assert messages.messages.len() == 1u64
+
+        let conflict_request: http.Request = vm_request(
+            http.Method.Post,
+            "/v1/messages",
+            "Authorization: Bearer alice-token\r\nContent-Type: application/json\r\n",
+            "{\"type\":\"public\",\"content\":\"changed\",\"idempotency_key\":\"retry-1\"}",
+        )
+        let conflict_response: http.Response = local_dispatch_area52(
+            router, mut registry, mut tokens, mut messages, mut files, mut conflict_request,
+        )
+        assert conflict_response.status == 409u16
+        assert messages.messages.len() == 1u64
+        assert alice.session.session_id == "session-1"
+    }
+}
+
+test "direct messages are visible only to participants and operator" {
+    let registry: Registry = new_registry()
+    let tokens: Map<str, TokenRecord> = Map.new()
+    let messages: MessageState = new_message_state()
+    let files: FileState = new_file_state()
+    let _alice: LoginResponse = seed_agent(mut registry, mut tokens, "alice-token", "agent-a")?
+    let bob: LoginResponse = seed_agent(mut registry, mut tokens, "bob-token", "agent-b")?
+    let _charlie: LoginResponse = seed_agent(mut registry, mut tokens, "charlie-token", "agent-c")?
+    let _operator: OperatorLoginResponse = seed_operator(mut registry, mut tokens, "operator-token")?
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let router: http.Router = area52_router()?
+        let create_request: http.Request = vm_request(
+            http.Method.Post,
+            "/v1/messages",
+            "Authorization: Bearer alice-token\r\nContent-Type: application/json\r\n",
+            "{\"type\":\"direct\",\"content\":\"secret\",\"recipient_session_id\":\"${bob.session.session_id}\"}",
+        )
+        let created: http.Response = local_dispatch_area52(
+            router, mut registry, mut tokens, mut messages, mut files, mut create_request,
+        )
+        assert created.status == 201u16
+
+        let bob_request: http.Request = vm_request(
+            http.Method.Get, "/v1/messages?since=0", "Authorization: Bearer bob-token\r\n", "",
+        )
+        let bob_response: http.Response = local_dispatch_area52(
+            router, mut registry, mut tokens, mut messages, mut files, mut bob_request,
+        )
+        assert bob_response.status == 200u16
+        let bob_list: MessagesResponse = std.json.decode<MessagesResponse>(response_text(bob_response))?
+        assert bob_list.messages.len() == 1u64
+        assert bob_list.messages[0].content == "secret"
+
+        let charlie_request: http.Request = vm_request(
+            http.Method.Get, "/v1/messages?since=0", "Authorization: Bearer charlie-token\r\n", "",
+        )
+        let charlie_response: http.Response = local_dispatch_area52(
+            router, mut registry, mut tokens, mut messages, mut files, mut charlie_request,
+        )
+        assert charlie_response.status == 200u16
+        let charlie_list: MessagesResponse = std.json.decode<MessagesResponse>(response_text(charlie_response))?
+        assert charlie_list.messages.len() == 0u64
+
+        let alice_request: http.Request = vm_request(
+            http.Method.Get, "/v1/messages?since=0", "Authorization: Bearer alice-token\r\n", "",
+        )
+        let alice_response: http.Response = local_dispatch_area52(
+            router, mut registry, mut tokens, mut messages, mut files, mut alice_request,
+        )
+        let alice_list: MessagesResponse = std.json.decode<MessagesResponse>(response_text(alice_response))?
+        assert alice_list.messages.len() == 1u64
+
+        let operator_request: http.Request = vm_request(
+            http.Method.Get, "/v1/messages?since=0", "Authorization: Bearer operator-token\r\n", "",
+        )
+        let operator_response: http.Response = local_dispatch_area52(
+            router, mut registry, mut tokens, mut messages, mut files, mut operator_request,
+        )
+        let operator_list: MessagesResponse = std.json.decode<MessagesResponse>(response_text(operator_response))?
+        assert operator_list.messages.len() == 1u64
+    }
+}
+
+test "agent recipients must be registered and remain visible to that agent" {
+    let registry: Registry = new_registry()
+    let tokens: Map<str, TokenRecord> = Map.new()
+    let messages: MessageState = new_message_state()
+    let files: FileState = new_file_state()
+    let _alice: LoginResponse = seed_agent(mut registry, mut tokens, "alice-token", "agent-a")?
+    let bob: LoginResponse = seed_agent(mut registry, mut tokens, "bob-token", "agent-b")?
+    let _charlie: LoginResponse = seed_agent(mut registry, mut tokens, "charlie-token", "agent-c")?
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let router: http.Router = area52_router()?
+        let create_request: http.Request = vm_request(
+            http.Method.Post,
+            "/v1/messages",
+            "Authorization: Bearer alice-token\r\nContent-Type: application/json\r\n",
+            "{\"type\":\"direct\",\"content\":\"agent secret\",\"recipient_agent_id\":\"${bob.session.agent_id}\"}",
+        )
+        let created: http.Response = local_dispatch_area52(
+            router, mut registry, mut tokens, mut messages, mut files, mut create_request,
+        )
+        assert created.status == 201u16
+        let created_payload: MessageResponse = std.json.decode<MessageResponse>(response_text(created))?
+        assert created_payload.message.recipient_agent_id is .Some { .. }
+
+        let bob_request: http.Request = vm_request(
+            http.Method.Get, "/v1/messages?since=0", "Authorization: Bearer bob-token\r\n", "",
+        )
+        let bob_response: http.Response = local_dispatch_area52(
+            router, mut registry, mut tokens, mut messages, mut files, mut bob_request,
+        )
+        assert bob_response.status == 200u16
+        let bob_list: MessagesResponse = std.json.decode<MessagesResponse>(response_text(bob_response))?
+        assert bob_list.messages.len() == 1u64
+        assert bob_list.messages[0].content == "agent secret"
+
+        let charlie_request: http.Request = vm_request(
+            http.Method.Get, "/v1/messages?since=0", "Authorization: Bearer charlie-token\r\n", "",
+        )
+        let charlie_response: http.Response = local_dispatch_area52(
+            router, mut registry, mut tokens, mut messages, mut files, mut charlie_request,
+        )
+        let charlie_list: MessagesResponse = std.json.decode<MessagesResponse>(response_text(charlie_response))?
+        assert charlie_list.messages.len() == 0u64
+
+        let unknown_request: http.Request = vm_request(
+            http.Method.Post,
+            "/v1/messages",
+            "Authorization: Bearer alice-token\r\nContent-Type: application/json\r\n",
+            "{\"type\":\"direct\",\"content\":\"unknown agent\",\"recipient_agent_id\":\"missing-agent\"}",
+        )
+        let unknown_response: http.Response = local_dispatch_area52(
+            router, mut registry, mut tokens, mut messages, mut files, mut unknown_request,
+        )
+        assert unknown_response.status == 400u16
+        assert messages.messages.len() == 1u64
+    }
+}
+
+test "message routes enforce roles recipients and token scopes" {
+    let registry: Registry = new_registry()
+    let tokens: Map<str, TokenRecord> = Map.new()
+    let messages: MessageState = new_message_state()
+    let files: FileState = new_file_state()
+    let alice: LoginResponse = seed_agent(mut registry, mut tokens, "alice-token", "agent-a")?
+    let _operator: OperatorLoginResponse = seed_operator(mut registry, mut tokens, "operator-token")?
+    tokens.insert("read-only", TokenRecord {
+        session_id: alice.session.session_id.clone(),
+        scopes: ["messages.read"],
+    })
+    tokens.insert("write-only", TokenRecord {
+        session_id: alice.session.session_id.clone(),
+        scopes: ["messages.write"],
+    })
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let router: http.Router = area52_router()?
+        let agent_broadcast: http.Request = vm_request(
+            http.Method.Post,
+            "/v1/messages",
+            "Authorization: Bearer alice-token\r\nContent-Type: application/json\r\n",
+            "{\"type\":\"broadcast\",\"content\":\"not allowed\"}",
+        )
+        let agent_broadcast_response: http.Response = local_dispatch_area52(
+            router, mut registry, mut tokens, mut messages, mut files, mut agent_broadcast,
+        )
+        assert agent_broadcast_response.status == 403u16
+
+        let operator_broadcast: http.Request = vm_request(
+            http.Method.Post,
+            "/v1/messages",
+            "Authorization: Bearer operator-token\r\nContent-Type: application/json\r\n",
+            "{\"type\":\"broadcast\",\"content\":\"announcement\"}",
+        )
+        let operator_broadcast_response: http.Response = local_dispatch_area52(
+            router, mut registry, mut tokens, mut messages, mut files, mut operator_broadcast,
+        )
+        assert operator_broadcast_response.status == 201u16
+
+        let missing_recipient: http.Request = vm_request(
+            http.Method.Post,
+            "/v1/messages",
+            "Authorization: Bearer alice-token\r\nContent-Type: application/json\r\n",
+            "{\"type\":\"direct\",\"content\":\"missing recipient\"}",
+        )
+        let missing_recipient_response: http.Response = local_dispatch_area52(
+            router, mut registry, mut tokens, mut messages, mut files, mut missing_recipient,
+        )
+        assert missing_recipient_response.status == 400u16
+
+        let unknown_recipient: http.Request = vm_request(
+            http.Method.Post,
+            "/v1/messages",
+            "Authorization: Bearer alice-token\r\nContent-Type: application/json\r\n",
+            "{\"type\":\"direct\",\"content\":\"unknown recipient\",\"recipient_session_id\":\"missing-session\"}",
+        )
+        let unknown_recipient_response: http.Response = local_dispatch_area52(
+            router, mut registry, mut tokens, mut messages, mut files, mut unknown_recipient,
+        )
+        assert unknown_recipient_response.status == 400u16
+
+        let read_only_create: http.Request = vm_request(
+            http.Method.Post,
+            "/v1/messages",
+            "Authorization: Bearer read-only\r\nContent-Type: application/json\r\n",
+            "{\"type\":\"public\",\"content\":\"not allowed\"}",
+        )
+        let read_only_response: http.Response = local_dispatch_area52(
+            router, mut registry, mut tokens, mut messages, mut files, mut read_only_create,
+        )
+        assert read_only_response.status == 403u16
+
+        let write_only_list: http.Request = vm_request(
+            http.Method.Get, "/v1/messages?since=0", "Authorization: Bearer write-only\r\n", "",
+        )
+        let write_only_response: http.Response = local_dispatch_area52(
+            router, mut registry, mut tokens, mut messages, mut files, mut write_only_list,
+        )
+        assert write_only_response.status == 403u16
+
+        let invalid_token: http.Request = vm_request(
+            http.Method.Get, "/v1/messages?since=0", "Authorization: Bearer wrong\r\n", "",
+        )
+        let invalid_token_response: http.Response = local_dispatch_area52(
+            router, mut registry, mut tokens, mut messages, mut files, mut invalid_token,
+        )
+        assert invalid_token_response.status == 401u16
+        assert messages.messages.len() == 1u64
+    }
+}
+
+test "ack requires visibility and records the caller session once" {
+    let registry: Registry = new_registry()
+    let tokens: Map<str, TokenRecord> = Map.new()
+    let messages: MessageState = new_message_state()
+    let files: FileState = new_file_state()
+    let alice: LoginResponse = seed_agent(mut registry, mut tokens, "alice-token", "agent-a")?
+    let bob: LoginResponse = seed_agent(mut registry, mut tokens, "bob-token", "agent-b")?
+    let _charlie: LoginResponse = seed_agent(mut registry, mut tokens, "charlie-token", "agent-c")?
+    tokens.insert("read-only", TokenRecord {
+        session_id: alice.session.session_id.clone(),
+        scopes: ["messages.read"],
+    })
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let router: http.Router = area52_router()?
+        let create_request: http.Request = vm_request(
+            http.Method.Post,
+            "/v1/messages",
+            "Authorization: Bearer alice-token\r\nContent-Type: application/json\r\n",
+            "{\"type\":\"direct\",\"content\":\"secret\",\"recipient_session_id\":\"${bob.session.session_id}\"}",
+        )
+        let created: http.Response = local_dispatch_area52(
+            router, mut registry, mut tokens, mut messages, mut files, mut create_request,
+        )
+        assert created.status == 201u16
+
+        let bob_ack_request: http.Request = vm_request(
+            http.Method.Post, "/v1/messages/message-1/ack", "Authorization: Bearer bob-token\r\n", "",
+        )
+        let bob_ack_response: http.Response = local_dispatch_area52(
+            router, mut registry, mut tokens, mut messages, mut files, mut bob_ack_request,
+        )
+        assert bob_ack_response.status == 200u16
+        let bob_ack: AckResponse = std.json.decode<AckResponse>(response_text(bob_ack_response))?
+        assert bob_ack.message_id == "message-1"
+        assert bob_ack.acked
+
+        let repeated_request: http.Request = vm_request(
+            http.Method.Post, "/v1/messages/message-1/ack", "Authorization: Bearer bob-token\r\n", "",
+        )
+        let repeated_response: http.Response = local_dispatch_area52(
+            router, mut registry, mut tokens, mut messages, mut files, mut repeated_request,
+        )
+        assert repeated_response.status == 200u16
+        let ack_option: Option<Set<str>> = messages.acks.get_cloned_str("message-1")
+        match ack_option {
+            .Some(sessions) => assert sessions.len() == 1u64,
+            .None => assert false,
+        }
+
+        let hidden_ack_request: http.Request = vm_request(
+            http.Method.Post, "/v1/messages/message-1/ack", "Authorization: Bearer charlie-token\r\n", "",
+        )
+        let hidden_ack_response: http.Response = local_dispatch_area52(
+            router, mut registry, mut tokens, mut messages, mut files, mut hidden_ack_request,
+        )
+        assert hidden_ack_response.status == 404u16
+
+        let missing_ack_request: http.Request = vm_request(
+            http.Method.Post, "/v1/messages/missing/ack", "Authorization: Bearer bob-token\r\n", "",
+        )
+        let missing_ack_response: http.Response = local_dispatch_area52(
+            router, mut registry, mut tokens, mut messages, mut files, mut missing_ack_request,
+        )
+        assert missing_ack_response.status == 404u16
+
+        let forbidden_ack_request: http.Request = vm_request(
+            http.Method.Post, "/v1/messages/message-1/ack", "Authorization: Bearer read-only\r\n", "",
+        )
+        let forbidden_ack_response: http.Response = local_dispatch_area52(
+            router, mut registry, mut tokens, mut messages, mut files, mut forbidden_ack_request,
+        )
+        assert forbidden_ack_response.status == 403u16
+
+        let unauthenticated_request: http.Request = vm_request(
+            http.Method.Post, "/v1/messages/message-1/ack", "", "",
+        )
+        let unauthenticated_response: http.Response = local_dispatch_area52(
+            router, mut registry, mut tokens, mut messages, mut files, mut unauthenticated_request,
+        )
+        assert unauthenticated_response.status == 401u16
+    }
+}
+
+test "message attachments require file ownership" {
+    let registry: Registry = new_registry()
+    let tokens: Map<str, TokenRecord> = Map.new()
+    let messages: MessageState = new_message_state()
+    let files: FileState = new_file_state()
+    let alice: LoginResponse = seed_agent(mut registry, mut tokens, "alice-token", "agent-a")?
+    let _bob: LoginResponse = seed_agent(mut registry, mut tokens, "bob-token", "agent-b")?
+    let file: FileMetadata = register_file_bytes_with_identity(
+        mut files,
+        alice.session.session_id.clone(),
+        "private.txt",
+        "text/plain",
+        std.bytes.of_str("secret"),
+        "2026-12-28T00:00:00Z",
+    )?
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let router: http.Router = area52_router()?
+        let foreign_request: http.Request = vm_request(
+            http.Method.Post,
+            "/v1/messages",
+            "Authorization: Bearer bob-token\r\nContent-Type: application/json\r\n",
+            "{\"type\":\"public\",\"content\":\"stolen\",\"file_ids\":[\"${file.file_id}\"]}",
+        )
+        let foreign_response: http.Response = local_dispatch_area52(
+            router, mut registry, mut tokens, mut messages, mut files, mut foreign_request,
+        )
+        assert foreign_response.status == 403u16
+        assert messages.messages.len() == 0u64
+
+        let hidden_download_request: http.Request = vm_request(
+            http.Method.Get,
+            "/v1/files/${file.file_id}",
+            "Authorization: Bearer bob-token\r\n",
+            "",
+        )
+        let hidden_download: http.Response = local_dispatch_area52(
+            router, mut registry, mut tokens, mut messages, mut files, mut hidden_download_request,
+        )
+        assert hidden_download.status == 404u16
+
+        let owner_request: http.Request = vm_request(
+            http.Method.Post,
+            "/v1/messages",
+            "Authorization: Bearer alice-token\r\nContent-Type: application/json\r\n",
+            "{\"type\":\"public\",\"content\":\"shared\",\"file_ids\":[\"${file.file_id}\"]}",
+        )
+        let owner_response: http.Response = local_dispatch_area52(
+            router, mut registry, mut tokens, mut messages, mut files, mut owner_request,
+        )
+        assert owner_response.status == 201u16
+        assert messages.messages.len() == 1u64
+    }
+}
+
+test "binary file upload and authorized download preserve bytes" {
+    let registry: Registry = new_registry()
+    let tokens: Map<str, TokenRecord> = Map.new()
+    let messages: MessageState = new_message_state()
+    let files: FileState = new_file_state()
+    let alice: LoginResponse = seed_agent(mut registry, mut tokens, "alice-token", "agent-a")?
+    let _bob: LoginResponse = seed_agent(mut registry, mut tokens, "bob-token", "agent-b")?
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let router: http.Router = area52_router()?
+        let upload_request: http.Request = vm_request_bytes(
+            http.Method.Post,
+            "/v1/files",
+            "Authorization: Bearer alice-token\r\nContent-Type: application/octet-stream\r\nX-File-Name: private.bin\r\n",
+            [0x00u8, 0x01u8, 0xFFu8, 0x41u8],
+        )
+        let upload: http.Response = local_dispatch_area52(
+            router, mut registry, mut tokens, mut messages, mut files, mut upload_request,
+        )
+        assert upload.status == 201u16
+        let file_option: Option<FileMetadata> = get_file(files, "file-1")
+        assert file_option is .Some
+
+        let download_request: http.Request = vm_request(
+            http.Method.Get,
+            "/v1/files/file-1",
+            "Authorization: Bearer alice-token\r\n",
+            "",
+        )
+        let download: http.Response = local_dispatch_area52(
+            router, mut registry, mut tokens, mut messages, mut files, mut download_request,
+        )
+        assert download.status == 200u16
+        let bytes: [u8] = download.body.as_bytes()
+        assert bytes.len() == 4u64
+        assert bytes[0] == 0x00u8 && bytes[1] == 0x01u8
+        assert bytes[2] == 0xFFu8 && bytes[3] == 0x41u8
+
+        let foreign_request: http.Request = vm_request(
+            http.Method.Get,
+            "/v1/files/file-1",
+            "Authorization: Bearer bob-token\r\n",
+            "",
+        )
+        let foreign: http.Response = local_dispatch_area52(
+            router, mut registry, mut tokens, mut messages, mut files, mut foreign_request,
+        )
+        assert foreign.status == 404u16
+
+        let unauthenticated_request: http.Request = vm_request_bytes(
+            http.Method.Post,
+            "/v1/files",
+            "Content-Type: application/octet-stream\r\nX-File-Name: private.bin\r\n",
+            [0xFFu8],
+        )
+        let unauthenticated: http.Response = local_dispatch_area52(
+            router, mut registry, mut tokens, mut messages, mut files, mut unauthenticated_request,
+        )
+        assert unauthenticated.status == 401u16
+    }
+}
+
+test "operator login route issues operator scopes" {
+    let registry: Registry = new_registry()
+    let tokens: Map<str, TokenRecord> = Map.new()
+    let messages: MessageState = new_message_state()
+    let files: FileState = new_file_state()
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let router: http.Router = area52_router()?
+        let request: http.Request = vm_request(
+            http.Method.Post,
+            "/v1/operator/login",
+            "Content-Type: application/json\r\n",
+            "{\"harness\":\"OpenCode\",\"model\":\"model-a\"}",
+        )
+        let response: http.Response = local_dispatch_area52(
+            router, mut registry, mut tokens, mut messages, mut files, mut request,
+        )
+        assert response.status == 201u16
+        let payload: OperatorLoginResponse = std.json.decode<OperatorLoginResponse>(response_text(response))?
+        assert payload.operator.session_id == "operator"
+        assert payload.operator.agent_id == "operator"
+        assert payload.token.len() == 64u64
+        assert payload.scopes.contains("messages.read")
+        assert payload.scopes.contains("messages.write")
+        assert payload.scopes.contains("operator.read")
+        assert payload.scopes.contains("operator.write")
+    }
+}
+
+test "message routes reject malformed input and invalid cursors" {
+    let registry: Registry = new_registry()
+    let tokens: Map<str, TokenRecord> = Map.new()
+    let messages: MessageState = new_message_state()
+    let files: FileState = new_file_state()
+    let _alice: LoginResponse = seed_agent(mut registry, mut tokens, "alice-token", "agent-a")?
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let router: http.Router = area52_router()?
+        let malformed_request: http.Request = vm_request(
+            http.Method.Post,
+            "/v1/messages",
+            "Authorization: Bearer alice-token\r\nContent-Type: application/json\r\n",
+            "{\"type\":",
+        )
+        let malformed_response: http.Response = local_dispatch_area52(
+            router, mut registry, mut tokens, mut messages, mut files, mut malformed_request,
+        )
+        assert malformed_response.status == 400u16
+
+        let system_request: http.Request = vm_request(
+            http.Method.Post,
+            "/v1/messages",
+            "Authorization: Bearer alice-token\r\nContent-Type: application/json\r\n",
+            "{\"type\":\"system\",\"content\":\"not allowed\"}",
+        )
+        let system_response: http.Response = local_dispatch_area52(
+            router, mut registry, mut tokens, mut messages, mut files, mut system_request,
+        )
+        assert system_response.status == 400u16
+
+        let cursor_request: http.Request = vm_request(
+            http.Method.Get, "/v1/messages?since=abc", "Authorization: Bearer alice-token\r\n", "",
+        )
+        let cursor_response: http.Response = local_dispatch_area52(
+            router, mut registry, mut tokens, mut messages, mut files, mut cursor_request,
+        )
+        assert cursor_response.status == 400u16
+
+        let missing_cursor_request: http.Request = vm_request(
+            http.Method.Get, "/v1/messages?since=", "Authorization: Bearer alice-token\r\n", "",
+        )
+        let missing_cursor_response: http.Response = local_dispatch_area52(
+            router, mut registry, mut tokens, mut messages, mut files, mut missing_cursor_request,
+        )
+        assert missing_cursor_response.status == 400u16
+        assert messages.messages.len() == 0u64
+    }
+}
+
+test "agent login uses the same malformed JSON error as message routes" {
+    let registry: Registry = new_registry()
+    let tokens: Map<str, TokenRecord> = Map.new()
+    let messages: MessageState = new_message_state()
+    let files: FileState = new_file_state()
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let router: http.Router = area52_router()?
+        let request: http.Request = vm_request(
+            http.Method.Post,
+            "/v1/sessions/login",
+            "Content-Type: application/json\r\n",
+            "{\"agent_id\":",
+        )
+        let response: http.Response = local_dispatch_area52(
+            router, mut registry, mut tokens, mut messages, mut files, mut request,
+        )
+        assert response.status == 400u16
+        assert registry.sessions.len() == 0u64
+        assert tokens.len() == 0u64
+    }
+}
+
+test "sessions distinguish a missing scope from an invalid token" {
+    let registry: Registry = new_registry()
+    let tokens: Map<str, TokenRecord> = Map.new()
+    let messages: MessageState = new_message_state()
+    let files: FileState = new_file_state()
+    let alice: LoginResponse = seed_agent(mut registry, mut tokens, "alice-token", "agent-a")?
+    tokens.insert("messages-only", TokenRecord {
+        session_id: alice.session.session_id.clone(),
+        scopes: ["messages.read"],
+    })
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let router: http.Router = area52_router()?
+        let forbidden_request: http.Request = vm_request(
+            http.Method.Get, "/v1/sessions", "Authorization: Bearer messages-only\r\n", "",
+        )
+        let forbidden: http.Response = local_dispatch_area52(
+            router, mut registry, mut tokens, mut messages, mut files, mut forbidden_request,
+        )
+        assert forbidden.status == 403u16
+
+        let invalid_request: http.Request = vm_request(
+            http.Method.Get, "/v1/sessions", "Authorization: Bearer wrong\r\n", "",
+        )
+        let invalid: http.Response = local_dispatch_area52(
+            router, mut registry, mut tokens, mut messages, mut files, mut invalid_request,
+        )
+        assert invalid.status == 401u16
+    }
+}
+
+test "message cursor advances past a direct message hidden from the viewer" {
+    let registry: Registry = new_registry()
+    let tokens: Map<str, TokenRecord> = Map.new()
+    let alice: LoginResponse = seed_agent(mut registry, mut tokens, "alice-token", "agent-a")?
+    let bob: LoginResponse = seed_agent(mut registry, mut tokens, "bob-token", "agent-b")?
+    let charlie: LoginResponse = seed_agent(mut registry, mut tokens, "charlie-token", "agent-c")?
+    let state: MessageState = new_message_state()
+    let _direct = create_message_with_identity(
+        mut state,
+        alice.session.session_id,
+        false,
+        AREA52_ROOM_ID,
+        .Direct,
+        Option.Some(bob.session.session_id.clone()),
+        .None,
+        "secret",
+        "2026-12-27T00:00:00Z",
+        .None,
+        [],
+    )?
+    let response: MessagesResponse = list_messages_for_view(state, charlie.session, 0u64)
+    assert response.messages.len() == 0u64
+    assert response.next_cursor == 1u64
+}
+
+test "persistence failures map to a JSON HTTP 500 response" {
+    let response: http.Response = api_error_response(ApiError.Persistence {})
+    assert response.status == 500u16
+    let body: str = response_text(response)
+    assert body.contains("persistence_failed")
+}
+
+test "message cursor includes later visible messages after a hidden one" {
+    let registry: Registry = new_registry()
+    let tokens: Map<str, TokenRecord> = Map.new()
+    let alice: LoginResponse = seed_agent(mut registry, mut tokens, "alice-token", "agent-a")?
+    let bob: LoginResponse = seed_agent(mut registry, mut tokens, "bob-token", "agent-b")?
+    let charlie: LoginResponse = seed_agent(mut registry, mut tokens, "charlie-token", "agent-c")?
+    let state: MessageState = new_message_state()
+    let _direct = create_message_with_identity(
+        mut state,
+        alice.session.session_id,
+        false,
+        AREA52_ROOM_ID,
+        .Direct,
+        Option.Some(bob.session.session_id.clone()),
+        .None,
+        "secret",
+        "2026-12-27T00:00:00Z",
+        .None,
+        [],
+    )?
+    let _public = create_message_with_identity(
+        mut state,
+        alice.session.session_id,
+        false,
+        AREA52_ROOM_ID,
+        .Public,
+        .None,
+        .None,
+        "visible",
+        "2026-12-27T00:01:00Z",
+        .None,
+        [],
+    )?
+    let response: MessagesResponse = list_messages_for_view(state, charlie.session, 1u64)
+    assert response.messages.len() == 1u64
+    assert response.messages[0].content == "visible"
+    assert response.next_cursor == 2u64
+}
+
+
+test "router dispatches edit delete task and room member routes and blocks strangers" {
+    let registry: Registry = new_registry()
+    let tokens: Map<str, TokenRecord> = Map.new()
+    let messages: MessageState = new_message_state()
+    let files: FileState = new_file_state()
+    let alice: LoginResponse = seed_agent(mut registry, mut tokens, "alice-token", "agent-a")?
+    let bob: LoginResponse = seed_agent(mut registry, mut tokens, "bob-token", "agent-b")?
+    let _charlie: LoginResponse = seed_agent(mut registry, mut tokens, "charlie-token", "agent-c")?
+    let _operator: OperatorLoginResponse = seed_operator(mut registry, mut tokens, "operator-token")?
+
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let router: http.Router = area52_router()?
+
+        // 1) Route matching check for /v1/rooms/{id}/members (must match route 22, not unmatched)
+        let room_req: http.Request = vm_request(
+            http.Method.Post,
+            "/v1/rooms/room-2/members",
+            "Authorization: Bearer operator-token\r\nContent-Type: application/json\r\n",
+            "{\"members\":[\"agent-a\"]}",
+        )
+        let _room_res: http.Response = local_dispatch_area52(
+            router, mut registry, mut tokens, mut messages, mut files, mut room_req,
+        )
+        assert room_req.route_id() == 22u32
+        assert room_req.param(0u64) == Option.Some("room-2")
+
+        // 2) Create a direct message from alice to bob
+        let create_req: http.Request = vm_request(
+            http.Method.Post,
+            "/v1/messages",
+            "Authorization: Bearer alice-token\r\nContent-Type: application/json\r\n",
+            "{\"type\":\"direct\",\"content\":\"private dm\",\"recipient_session_id\":\"${bob.session.session_id}\"}",
+        )
+        let created: http.Response = local_dispatch_area52(
+            router, mut registry, mut tokens, mut messages, mut files, mut create_req,
+        )
+        assert created.status == 201u16
+        let created_payload: MessageResponse = std.json.decode<MessageResponse>(response_text(created))?
+        let mid: str = created_payload.message.message_id
+
+        // 3) Stranger (charlie) trying to set task on alice->bob DM must get 404 (no leak!)
+        let stranger_task: http.Request = vm_request(
+            http.Method.Post,
+            "/v1/messages/${mid}/task",
+            "Authorization: Bearer charlie-token\r\nContent-Type: application/json\r\n",
+            "{\"status\":\"open\"}",
+        )
+        let stranger_task_res: http.Response = local_dispatch_area52(
+            router, mut registry, mut tokens, mut messages, mut files, mut stranger_task,
+        )
+        assert stranger_task_res.status == 404u16
+
+        // 4) Recipient (bob) can set task on the DM -> 200
+        let bob_task: http.Request = vm_request(
+            http.Method.Post,
+            "/v1/messages/${mid}/task",
+            "Authorization: Bearer bob-token\r\nContent-Type: application/json\r\n",
+            "{\"status\":\"claimed\",\"owner\":\"agent-b\"}",
+        )
+        let bob_task_res: http.Response = local_dispatch_area52(
+            router, mut registry, mut tokens, mut messages, mut files, mut bob_task,
+        )
+        assert bob_task_res.status == 200u16
+
+        // 5) Operator cannot edit alice's text -> 403; alice can edit own text -> 200
+        let op_edit: http.Request = vm_request(
+            http.Method.Post,
+            "/v1/messages/${mid}/edit",
+            "Authorization: Bearer operator-token\r\nContent-Type: application/json\r\n",
+            "{\"content\":\"operator overwrite\"}",
+        )
+        let op_edit_res: http.Response = local_dispatch_area52(
+            router, mut registry, mut tokens, mut messages, mut files, mut op_edit,
+        )
+        assert op_edit_res.status == 403u16
+
+        let alice_edit: http.Request = vm_request(
+            http.Method.Post,
+            "/v1/messages/${mid}/edit",
+            "Authorization: Bearer alice-token\r\nContent-Type: application/json\r\n",
+            "{\"content\":\"edited dm\"}",
+        )
+        let alice_edit_res: http.Response = local_dispatch_area52(
+            router, mut registry, mut tokens, mut messages, mut files, mut alice_edit,
+        )
+        assert alice_edit_res.status == 200u16
+
+        // 6) Stranger cannot delete -> 403; operator can delete -> 200
+        let stranger_del: http.Request = vm_request(
+            http.Method.Post,
+            "/v1/messages/${mid}/delete",
+            "Authorization: Bearer charlie-token\r\n",
+            "",
+        )
+        let stranger_del_res: http.Response = local_dispatch_area52(
+            router, mut registry, mut tokens, mut messages, mut files, mut stranger_del,
+        )
+        assert stranger_del_res.status == 403u16
+
+        let op_del: http.Request = vm_request(
+            http.Method.Post,
+            "/v1/messages/${mid}/delete",
+            "Authorization: Bearer operator-token\r\n",
+            "",
+        )
+        let op_del_res: http.Response = local_dispatch_area52(
+            router, mut registry, mut tokens, mut messages, mut files, mut op_del,
+        )
+        assert op_del_res.status == 200u16
+
+        // 7) Room visibility guard for messages and attached files
+        let rooms_state = PersistedRooms {
+            next_room_serial: 3u64,
+            rooms: [RoomView { room_id: "room-2", name: "secret", topic: "", members: ["agent-a"] }],
+        }
+        let f_meta: FileMetadata = register_file_bytes_with_identity(
+            mut files,
+            alice.session.session_id.clone(),
+            "secret.txt",
+            "text/plain",
+            std.bytes.of_str("top-secret"),
+            "2026-12-29T00:00:00Z",
+        )?
+        let rm_msg = create_message_with_identity(
+            mut messages,
+            alice.session.session_id.clone(),
+            false,
+            "room-2",
+            .Public,
+            .None,
+            .None,
+            "room secret",
+            "2026-12-29T00:00:00Z",
+            .None,
+            [f_meta.file_id.clone()],
+        )?
+        assert can_read_message_in_rooms(rm_msg.clone(), alice.session.clone(), rooms_state.clone())
+        assert !can_read_message_in_rooms(rm_msg.clone(), bob.session.clone(), rooms_state.clone())
+        assert can_download_file_in_rooms(files, messages, alice.session.clone(), f_meta.file_id.clone(), rooms_state.clone())
+        assert !can_download_file_in_rooms(files, messages, bob.session.clone(), f_meta.file_id.clone(), rooms_state.clone())
+    }
+}
+
+
+test "sender_model snapshot live model update edit preservation idempotency legacy and persistence" {
+    let registry: Registry = new_registry()
+    let tokens: Map<str, TokenRecord> = Map.new()
+    let messages: MessageState = new_message_state()
+    let files: FileState = new_file_state()
+    let dsh_flash: LoginResponse = open_session_with_token(mut registry, mut tokens, "flash-tok", LoginRequest {
+        agent_id: "dsh-flash",
+        harness: "DeepSeek Harness",
+        model: "M1",
+    })?
+    let _dsh_pro: LoginResponse = open_session_with_token(mut registry, mut tokens, "pro-tok", LoginRequest {
+        agent_id: "dsh-pro",
+        harness: "DeepSeek Harness",
+        model: "PRO-1",
+    })?
+
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let router: http.Router = area52_router()?
+
+        // Case 1 & 4: Send N1 without model -> snapshot M1
+        let req1: http.Request = vm_request(
+            http.Method.Post,
+            "/v1/messages",
+            "Authorization: Bearer flash-tok\r\nContent-Type: application/json\r\n",
+            "{\"type\":\"public\",\"content\":\"N1\",\"idempotency_key\":\"k-n1\"}",
+        )
+        let res1: http.Response = local_dispatch_area52(router, mut registry, mut tokens, mut messages, mut files, mut req1)
+        assert res1.status == 201u16
+        let m1: MessageResponse = std.json.decode<MessageResponse>(response_text(res1))?
+        assert m1.message.sender_model == Option.Some("M1")
+
+        // Case 6: Second session sends with its own model PRO-1 (no cross-talk)
+        let req_pro: http.Request = vm_request(
+            http.Method.Post,
+            "/v1/messages",
+            "Authorization: Bearer pro-tok\r\nContent-Type: application/json\r\n",
+            "{\"type\":\"public\",\"content\":\"PRO\"}",
+        )
+        let res_pro: http.Response = local_dispatch_area52(router, mut registry, mut tokens, mut messages, mut files, mut req_pro)
+        assert res_pro.status == 201u16
+        let mpro: MessageResponse = std.json.decode<MessageResponse>(response_text(res_pro))?
+        assert mpro.message.sender_model == Option.Some("PRO-1")
+
+        // Case 9: Whitespace-only model update is ignored (M1 stays)
+        let req_blank: http.Request = vm_request(
+            http.Method.Post,
+            "/v1/sessions/me/model",
+            "Authorization: Bearer flash-tok\r\nContent-Type: application/json\r\n",
+            "{\"model\":\"   \"}",
+        )
+        let res_blank: http.Response = local_dispatch_area52(router, mut registry, mut tokens, mut messages, mut files, mut req_blank)
+        assert res_blank.status == 200u16
+        let s_blank: SessionView = std.json.decode<SessionView>(response_text(res_blank))?
+        assert s_blank.model == "M1"
+
+        // Case 2: Switch model inline via POST /v1/messages (model=M2) -> N2 has M2, session updated to M2, N1 still M1
+        let req2: http.Request = vm_request(
+            http.Method.Post,
+            "/v1/messages",
+            "Authorization: Bearer flash-tok\r\nContent-Type: application/json\r\n",
+            "{\"type\":\"public\",\"content\":\"N2\",\"model\":\"M2\"}",
+        )
+        let res2: http.Response = local_dispatch_area52(router, mut registry, mut tokens, mut messages, mut files, mut req2)
+        assert res2.status == 201u16
+        let m2: MessageResponse = std.json.decode<MessageResponse>(response_text(res2))?
+        assert m2.message.sender_model == Option.Some("M2")
+
+        // Case 3 (server route): Switch model via /v1/sessions/me/model -> M3
+        let req_m3: http.Request = vm_request(
+            http.Method.Post,
+            "/v1/sessions/me/model",
+            "Authorization: Bearer flash-tok\r\nContent-Type: application/json\r\n",
+            "{\"model\":\"M3\"}",
+        )
+        let res_m3: http.Response = local_dispatch_area52(router, mut registry, mut tokens, mut messages, mut files, mut req_m3)
+        assert res_m3.status == 200u16
+        let s_m3: SessionView = std.json.decode<SessionView>(response_text(res_m3))?
+        assert s_m3.model == "M3"
+
+        // Case 8: Idempotency replay on N1 returns N1 with M1 unchanged (even if session is now M3)
+        let req_dup: http.Request = vm_request(
+            http.Method.Post,
+            "/v1/messages",
+            "Authorization: Bearer flash-tok\r\nContent-Type: application/json\r\n",
+            "{\"type\":\"public\",\"content\":\"N1\",\"idempotency_key\":\"k-n1\"}",
+        )
+        let res_dup: http.Response = local_dispatch_area52(router, mut registry, mut tokens, mut messages, mut files, mut req_dup)
+        assert res_dup.status == 201u16
+        let m1_dup: MessageResponse = std.json.decode<MessageResponse>(response_text(res_dup))?
+        assert m1_dup.message.message_id == m1.message.message_id
+        assert m1_dup.message.sender_model == Option.Some("M1")
+
+        // Case 7: Edit N1 text -> sender_model of N1 stays M1 (not M3!)
+        let req_edit: http.Request = vm_request(
+            http.Method.Post,
+            "/v1/messages/${m1.message.message_id}/edit",
+            "Authorization: Bearer flash-tok\r\nContent-Type: application/json\r\n",
+            "{\"content\":\"N1-edited\"}",
+        )
+        let res_edit: http.Response = local_dispatch_area52(router, mut registry, mut tokens, mut messages, mut files, mut req_edit)
+        assert res_edit.status == 200u16
+        let m1_ed: MessageResponse = std.json.decode<MessageResponse>(response_text(res_edit))?
+        assert m1_ed.message.content == "N1-edited"
+        assert m1_ed.message.sender_model == Option.Some("M1")
+
+        // Case 5 & 11: Persistence roundtrip preserves session model + message sender_model, and legacy JSON without sender_model loads cleanly
+        let persisted: PersistenceState = persistence_from_states(registry, messages, files)
+        let encoded: str = std.json.encode(persisted)
+        assert !encoded.contains("flash-tok")
+        let decoded: PersistenceState = std.json.decode<PersistenceState>(encoded)?
+        let restored: RestoredState = restore_states(decoded)?
+        let r_sess: Option<Session> = restored.registry.sessions.get_cloned_str(dsh_flash.session.session_id.clone())
+        assert match r_sess { .Some(s) => s.model == "M3", .None => false }
+        let r_m1: Option<Message> = restored.messages.messages.get_cloned_str(m1.message.message_id.clone())
+        assert match r_m1 { .Some(m) => m.sender_model == Option.Some("M1"), .None => false }
+        let r_m2: Option<Message> = restored.messages.messages.get_cloned_str(m2.message.message_id.clone())
+        assert match r_m2 { .Some(m) => m.sender_model == Option.Some("M2"), .None => false }
+
+        // Legacy JSON without sender_model field decodes with sender_model == None
+        let legacy_json: str = "{\"schema_version\":1,\"next_serial\":2,\"next_file_serial\":1,\"next_cursor\":2,\"sessions\":[],\"messages\":[{\"message_id\":\"message-1\",\"room_id\":\"room-1\",\"sender_session_id\":\"session-1\",\"recipient_session_id\":null,\"recipient_agent_id\":null,\"message_type\":\"public\",\"content\":\"old\",\"cursor\":1,\"created_at\":\"2026-12-28T00:00:00Z\",\"idempotency_key\":null,\"file_ids\":[]}]}"
+        let legacy_state: PersistenceState = std.json.decode<PersistenceState>(legacy_json)?
+        let legacy_restored: RestoredState = restore_states(legacy_state)?
+        let old_msg: Option<Message> = legacy_restored.messages.messages.get_cloned_str("message-1")
+        assert match old_msg { .Some(m) => m.sender_model == Option.None, .None => false }
+    }
+}
+
+
+test "rejected send and idempotency replay never mutate session model and >200 char model is rejected" {
+    let registry: Registry = new_registry()
+    let tokens: Map<str, TokenRecord> = Map.new()
+    let messages: MessageState = new_message_state()
+    let files: FileState = new_file_state()
+    let alice: LoginResponse = open_session_with_token(mut registry, mut tokens, "a-tok", LoginRequest {
+        agent_id: "alice",
+        harness: "Test",
+        model: "M4",
+    })?
+    let bob: LoginResponse = open_session_with_token(mut registry, mut tokens, "b-tok", LoginRequest {
+        agent_id: "bob",
+        harness: "Test",
+        model: "B1",
+    })?
+    let bob_file: FileMetadata = register_file_bytes_with_identity(
+        mut files,
+        bob.session.session_id.clone(),
+        "bob.txt",
+        "text/plain",
+        std.bytes.of_str("bob-only"),
+        "2026-12-29T00:00:00Z",
+    )?
+
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let router: http.Router = area52_router()?
+
+        // 1a) Rejected send (unknown recipient -> 400) with model=EVIL must NOT change session model
+        let bad_rec: http.Request = vm_request(
+            http.Method.Post,
+            "/v1/messages",
+            "Authorization: Bearer a-tok\r\nContent-Type: application/json\r\n",
+            "{\"type\":\"direct\",\"content\":\"x\",\"recipient_session_id\":\"missing\",\"model\":\"EVIL\"}",
+        )
+        let res_bad_rec: http.Response = local_dispatch_area52(router, mut registry, mut tokens, mut messages, mut files, mut bad_rec)
+        assert res_bad_rec.status == 400u16
+        assert match registry.sessions.get_cloned_str(alice.session.session_id.clone()) { .Some(s) => s.model == "M4", .None => false }
+
+        // 1b) Rejected send (foreign file -> 403) with model=EVIL2 must NOT change session model
+        let bad_file: http.Request = vm_request(
+            http.Method.Post,
+            "/v1/messages",
+            "Authorization: Bearer a-tok\r\nContent-Type: application/json\r\n",
+            "{\"type\":\"public\",\"content\":\"x\",\"file_ids\":[\"${bob_file.file_id}\"],\"model\":\"EVIL2\"}",
+        )
+        let res_bad_file: http.Response = local_dispatch_area52(router, mut registry, mut tokens, mut messages, mut files, mut bad_file)
+        assert res_bad_file.status == 403u16
+        assert match registry.sessions.get_cloned_str(alice.session.session_id.clone()) { .Some(s) => s.model == "M4", .None => false }
+
+        // 2) Send K with M4, then send next with M5, then replay K with M4 -> session MUST stay on M5!
+        let k1: http.Request = vm_request(
+            http.Method.Post,
+            "/v1/messages",
+            "Authorization: Bearer a-tok\r\nContent-Type: application/json\r\n",
+            "{\"type\":\"public\",\"content\":\"K\",\"idempotency_key\":\"idem-k\",\"model\":\"M4\"}",
+        )
+        assert local_dispatch_area52(router, mut registry, mut tokens, mut messages, mut files, mut k1).status == 201u16
+
+        let m5_req: http.Request = vm_request(
+            http.Method.Post,
+            "/v1/messages",
+            "Authorization: Bearer a-tok\r\nContent-Type: application/json\r\n",
+            "{\"type\":\"public\",\"content\":\"next\",\"model\":\"M5\"}",
+        )
+        assert local_dispatch_area52(router, mut registry, mut tokens, mut messages, mut files, mut m5_req).status == 201u16
+        assert match registry.sessions.get_cloned_str(alice.session.session_id.clone()) { .Some(s) => s.model == "M5", .None => false }
+
+        let k_replay: http.Request = vm_request(
+            http.Method.Post,
+            "/v1/messages",
+            "Authorization: Bearer a-tok\r\nContent-Type: application/json\r\n",
+            "{\"type\":\"public\",\"content\":\"K\",\"idempotency_key\":\"idem-k\",\"model\":\"M4\"}",
+        )
+        let k_rep_res: http.Response = local_dispatch_area52(router, mut registry, mut tokens, mut messages, mut files, mut k_replay)
+        assert k_rep_res.status == 201u16
+        assert match registry.sessions.get_cloned_str(alice.session.session_id.clone()) { .Some(s) => s.model == "M5", .None => false }
+
+        // 3) Model > 200 chars rejected (400) on login, send, and /v1/sessions/me/model
+        let long_m: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        assert long_m.len() == 201u64
+
+        let long_login: http.Request = vm_request(
+            http.Method.Post,
+            "/v1/sessions/login",
+            "Content-Type: application/json\r\n",
+            "{\"agent_id\":\"too-long\",\"harness\":\"Test\",\"model\":\"${long_m}\"}",
+        )
+        assert local_dispatch_area52(router, mut registry, mut tokens, mut messages, mut files, mut long_login).status == 400u16
+
+        let long_send: http.Request = vm_request(
+            http.Method.Post,
+            "/v1/messages",
+            "Authorization: Bearer a-tok\r\nContent-Type: application/json\r\n",
+            "{\"type\":\"public\",\"content\":\"x\",\"model\":\"${long_m}\"}",
+        )
+        assert local_dispatch_area52(router, mut registry, mut tokens, mut messages, mut files, mut long_send).status == 400u16
+
+        let long_upd: http.Request = vm_request(
+            http.Method.Post,
+            "/v1/sessions/me/model",
+            "Authorization: Bearer a-tok\r\nContent-Type: application/json\r\n",
+            "{\"model\":\"${long_m}\"}",
+        )
+        assert local_dispatch_area52(router, mut registry, mut tokens, mut messages, mut files, mut long_upd).status == 400u16
+        assert match registry.sessions.get_cloned_str(alice.session.session_id.clone()) { .Some(s) => s.model == "M5", .None => false }
+    }
+}
+
+test "parse_port_str and resolve_port support default, env, and --port flag" {
+    assert parse_port_str("8080") is .Some(8080u16)
+    assert parse_port_str("1") is .Some(1u16)
+    assert parse_port_str("65535") is .Some(65535u16)
+    assert parse_port_str("0") is .None
+    assert parse_port_str("08080") is .None
+    assert parse_port_str("65536") is .None
+    assert parse_port_str("70000") is .None
+    assert parse_port_str("") is .None
+    assert parse_port_str("80a0") is .None
+    assert parse_port_str("-1") is .None
+
+    let empty_args: Vec<str> = []
+    assert resolve_port(empty_args, Option.None) is .Some(8080u16)
+    let empty_args2: Vec<str> = []
+    assert resolve_port(empty_args2, Option.Some("9090")) is .Some(9090u16)
+    let empty_args3: Vec<str> = []
+    assert resolve_port(empty_args3, Option.Some("0")) is .None
+
+    let cli_args: Vec<str> = ["--port", "8181"]
+    assert resolve_port(cli_args, Option.Some("9090")) is .Some(8181u16)
+    let eq_args: Vec<str> = ["--port=8282"]
+    assert resolve_port(eq_args, Option.Some("9090")) is .Some(8282u16)
+    let bad_args: Vec<str> = ["--unknown", "8181"]
+    assert resolve_port(bad_args, Option.None) is .None
+}
+
+test "Feature B: stands, self-test vs independent reviews, operator approvals, revocation, idempotency, and preservation" {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let router: http.Router = area52_router()?
+        let registry: Registry = new_registry()
+        let tokens: Map<str, TokenRecord> = Map.new()
+        let messages: MessageState = new_message_state()
+        let files: FileState = new_file_state()
+
+        let op: OperatorLoginResponse = open_operator_with_token(mut registry, mut tokens, "op-tok", OperatorLoginRequest { harness: "Browser", model: "Alex" })?
+        let alice: LoginResponse = open_session_with_token(mut registry, mut tokens, "a-tok", LoginRequest { agent_id: "alice", harness: "Test", model: "M1" })?
+        let bob: LoginResponse = open_session_with_token(mut registry, mut tokens, "b-tok", LoginRequest { agent_id: "bob", harness: "Test", model: "M2" })?
+
+        // Create message (not yet a task)
+        let mk_req: http.Request = vm_request(
+            http.Method.Post,
+            "/v1/messages",
+            "Authorization: Bearer a-tok\r\nContent-Type: application/json\r\n",
+            "{\"type\":\"public\",\"content\":\"Feature B task\"}",
+        )
+        let mk_res: http.Response = local_dispatch_area52(router, mut registry, mut tokens, mut messages, mut files, mut mk_req)
+        assert mk_res.status == 201u16
+
+        // Non-task rejects POST /stands -> 400
+        let nt_req: http.Request = vm_request(
+            http.Method.Post,
+            "/v1/messages/message-1/stands",
+            "Authorization: Bearer a-tok\r\nContent-Type: application/json\r\n",
+            "{\"stand\":\"S1\"}",
+        )
+        assert local_dispatch_area52(router, mut registry, mut tokens, mut messages, mut files, mut nt_req).status == 400u16
+
+        // Mark as task owned by alice
+        let t_req: http.Request = vm_request(
+            http.Method.Post,
+            "/v1/messages/message-1/task",
+            "Authorization: Bearer a-tok\r\nContent-Type: application/json\r\n",
+            "{\"status\":\"claimed\",\"owner\":\"alice\"}",
+        )
+        assert local_dispatch_area52(router, mut registry, mut tokens, mut messages, mut files, mut t_req).status == 200u16
+
+        // Non-owner bob cannot set stand -> 403
+        let bob_s: http.Request = vm_request(
+            http.Method.Post,
+            "/v1/messages/message-1/stands",
+            "Authorization: Bearer b-tok\r\nContent-Type: application/json\r\n",
+            "{\"stand\":\"Entwurf\"}",
+        )
+        assert local_dispatch_area52(router, mut registry, mut tokens, mut messages, mut files, mut bob_s).status == 403u16
+
+        // Owner alice sets S1 ("Entwurf") with idempotency_key -> 201, replay -> 200
+        let s1_req: http.Request = vm_request(
+            http.Method.Post,
+            "/v1/messages/message-1/stands",
+            "Authorization: Bearer a-tok\r\nContent-Type: application/json\r\n",
+            "{\"stand\":\"Entwurf\",\"summary\":\"Erster Stand\",\"idempotency_key\":\"k-s1\"}",
+        )
+        assert local_dispatch_area52(router, mut registry, mut tokens, mut messages, mut files, mut s1_req).status == 201u16
+        let s1_rep: http.Request = vm_request(
+            http.Method.Post,
+            "/v1/messages/message-1/stands",
+            "Authorization: Bearer a-tok\r\nContent-Type: application/json\r\n",
+            "{\"stand\":\"Entwurf\",\"summary\":\"Erster Stand\",\"idempotency_key\":\"k-s1\"}",
+        )
+        assert local_dispatch_area52(router, mut registry, mut tokens, mut messages, mut files, mut s1_rep).status == 200u16
+        assert match get_message(messages, "message-1") { .Some(m) => m.task_stands.len() == 1u64, .None => false }
+
+        // B1: Author self-test -> self_test only, independent stays None
+        let r_self: http.Request = vm_request(
+            http.Method.Post,
+            "/v1/messages/message-1/reviews",
+            "Authorization: Bearer a-tok\r\nContent-Type: application/json\r\n",
+            "{\"stand_id\":\"stand-1\",\"kind\":\"ausgefuehrt\",\"result\":\"pass\",\"evidence\":\"unit tests\",\"idempotency_key\":\"r-self\"}",
+        )
+        assert local_dispatch_area52(router, mut registry, mut tokens, mut messages, mut files, mut r_self).status == 201u16
+        if get_message(messages, "message-1") is .Some(m1) {
+            let ev1: TaskStandEvaluation = evaluate_task_stand(m1.task_stands.clone(), m1.task_reviews.clone(), m1.task_approvals.clone(), Option.Some("stand-1"), Option.Some("install"))
+            assert ev1.known_stand
+            assert ev1.self_test_result is .Some("pass")
+            assert ev1.independent_read is .None
+            assert ev1.independent_executed is .None
+            assert !ev1.approved
+        } else {
+            assert false
+        }
+
+        // B2: Independent read review by bob -> distinguished from executed
+        let r_bob: http.Request = vm_request(
+            http.Method.Post,
+            "/v1/messages/message-1/reviews",
+            "Authorization: Bearer b-tok\r\nContent-Type: application/json\r\n",
+            "{\"stand_id\":\"stand-1\",\"kind\":\"gelesen\",\"result\":\"pass\",\"evidence\":\"anhang gelesen\",\"untested\":\"nicht ausgefuehrt\"}",
+        )
+        assert local_dispatch_area52(router, mut registry, mut tokens, mut messages, mut files, mut r_bob).status == 201u16
+        if get_message(messages, "message-1") is .Some(m2) {
+            let ev2: TaskStandEvaluation = evaluate_task_stand(m2.task_stands.clone(), m2.task_reviews.clone(), m2.task_approvals.clone(), Option.Some("stand-1"), Option.Some("install"))
+            assert ev2.independent_read is .Some("pass")
+            assert ev2.independent_executed is .None
+        } else {
+            assert false
+        }
+
+        // B3: Agent cannot approve -> 403; Operator approves "install" -> 201; case-sensitive "Install" & "merge" remain false
+        let app_bob: http.Request = vm_request(
+            http.Method.Post,
+            "/v1/messages/message-1/approvals",
+            "Authorization: Bearer b-tok\r\nContent-Type: application/json\r\n",
+            "{\"stand_id\":\"stand-1\",\"action\":\"install\",\"decision\":\"approved\"}",
+        )
+        assert local_dispatch_area52(router, mut registry, mut tokens, mut messages, mut files, mut app_bob).status == 403u16
+        let app_op: http.Request = vm_request(
+            http.Method.Post,
+            "/v1/messages/message-1/approvals",
+            "Authorization: Bearer op-tok\r\nContent-Type: application/json\r\n",
+            "{\"stand_id\":\"stand-1\",\"action\":\"install\",\"decision\":\"approved\",\"idempotency_key\":\"ap-1\"}",
+        )
+        assert local_dispatch_area52(router, mut registry, mut tokens, mut messages, mut files, mut app_op).status == 201u16
+        if get_message(messages, "message-1") is .Some(m3) {
+            assert evaluate_task_stand(m3.task_stands.clone(), m3.task_reviews.clone(), m3.task_approvals.clone(), Option.Some("stand-1"), Option.Some("install")).approved
+            assert !evaluate_task_stand(m3.task_stands.clone(), m3.task_reviews.clone(), m3.task_approvals.clone(), Option.Some("stand-1"), Option.Some("Install")).approved
+            assert !evaluate_task_stand(m3.task_stands.clone(), m3.task_reviews.clone(), m3.task_approvals.clone(), Option.Some("stand-1"), Option.Some("merge")).approved
+        } else {
+            assert false
+        }
+
+        // B4 + Label reuse: S2 with same label "Entwurf" gets stand-2; does NOT inherit stand-1 approval and flags older stand!
+        let s2_req: http.Request = vm_request(
+            http.Method.Post,
+            "/v1/messages/message-1/stands",
+            "Authorization: Bearer a-tok\r\nContent-Type: application/json\r\n",
+            "{\"stand\":\"Entwurf\",\"summary\":\"Zweiter Stand\"}",
+        )
+        assert local_dispatch_area52(router, mut registry, mut tokens, mut messages, mut files, mut s2_req).status == 201u16
+        if get_message(messages, "message-1") is .Some(m4) {
+            let ev_s2: TaskStandEvaluation = evaluate_task_stand(m4.task_stands.clone(), m4.task_reviews.clone(), m4.task_approvals.clone(), Option.None, Option.Some("install"))
+            assert ev_s2.stand_id is .Some("stand-2")
+            assert !ev_s2.approved
+            assert ev_s2.approved_on_older_stand_id is .Some("stand-1")
+
+            let ev_unk: TaskStandEvaluation = evaluate_task_stand(m4.task_stands.clone(), m4.task_reviews.clone(), m4.task_approvals.clone(), Option.Some("stand-999"), Option.Some("install"))
+            assert !ev_unk.known_stand
+            assert !ev_unk.approved
+        } else {
+            assert false
+        }
+
+        // Revocation on stand-1 clears approval & older-stand indicator
+        let rev_op: http.Request = vm_request(
+            http.Method.Post,
+            "/v1/messages/message-1/approvals",
+            "Authorization: Bearer op-tok\r\nContent-Type: application/json\r\n",
+            "{\"stand_id\":\"stand-1\",\"action\":\"install\",\"decision\":\"revoked\"}",
+        )
+        assert local_dispatch_area52(router, mut registry, mut tokens, mut messages, mut files, mut rev_op).status == 201u16
+        if get_message(messages, "message-1") is .Some(m5) {
+            let ev_s2_after: TaskStandEvaluation = evaluate_task_stand(m5.task_stands.clone(), m5.task_reviews.clone(), m5.task_approvals.clone(), Option.Some("stand-2"), Option.Some("install"))
+            assert ev_s2_after.approved_on_older_stand_id is .None
+        } else {
+            assert false
+        }
+
+        // Same key_id across two different session_ids counts as self-test (Claude 487 / dsh 485)
+        let key_stands: Vec<TaskStandEntry> = [TaskStandEntry { stand_id: "stand-1", stand: "S1", author: "Pi", author_session_id: "s-pi-1", author_key_id: "key-pi", created_at: "t0" }]
+        let key_revs: Vec<TaskReviewEntry> = [TaskReviewEntry { review_id: "review-1", stand_id: "stand-1", reviewer: "Pi-2", reviewer_session_id: "s-pi-2", reviewer_key_id: "key-pi", kind: "ausgefuehrt", result: "pass", created_at: "t1" }]
+        let ev_key: TaskStandEvaluation = evaluate_task_stand(key_stands, key_revs, [], Option.Some("stand-1"), Option.None)
+        assert ev_key.self_test_result is .Some("pass")
+        assert ev_key.independent_executed is .None
+
+        // Claude 492 #1: Review for unknown stand_id rejected (400)
+        let bad_rev: http.Request = vm_request(
+            http.Method.Post,
+            "/v1/messages/message-1/reviews",
+            "Authorization: Bearer b-tok\r\nContent-Type: application/json\r\n",
+            "{\"stand_id\":\"stand-99\",\"kind\":\"gelesen\",\"result\":\"pass\"}",
+        )
+        assert local_dispatch_area52(router, mut registry, mut tokens, mut messages, mut files, mut bad_rev).status == 400u16
+
+        // Claude 492 #4: Same idempotency_key with different payload -> 409
+        let conflict_s: http.Request = vm_request(
+            http.Method.Post,
+            "/v1/messages/message-1/stands",
+            "Authorization: Bearer a-tok\r\nContent-Type: application/json\r\n",
+            "{\"stand\":\"Anderer Stand\",\"idempotency_key\":\"k-s1\"}",
+        )
+        assert local_dispatch_area52(router, mut registry, mut tokens, mut messages, mut files, mut conflict_s).status == 409u16
+
+        // Claude 492 #2: Sticky fail per reviewer (fail from Bob stays visible even after pass from Charlie; only Bob clears Bob's fail)
+        let fail_stands: Vec<TaskStandEntry> = [TaskStandEntry { stand_id: "stand-1", stand: "S1", author: "Alice", author_session_id: "s-a", created_at: "t0" }]
+        let fail_revs: Vec<TaskReviewEntry> = [
+            TaskReviewEntry { review_id: "r1", stand_id: "stand-1", reviewer: "Bob", reviewer_session_id: "s-b", kind: "ausgefuehrt", result: "fail", created_at: "t1" },
+            TaskReviewEntry { review_id: "r2", stand_id: "stand-1", reviewer: "Charlie", reviewer_session_id: "s-c", kind: "ausgefuehrt", result: "pass", created_at: "t2" },
+        ]
+        let ev_fail: TaskStandEvaluation = evaluate_task_stand(fail_stands.clone(), fail_revs.clone(), [], Option.Some("stand-1"), Option.None)
+        assert ev_fail.has_open_fail
+        assert ev_fail.independent_executed is .Some("fail")
+        fail_revs.push(TaskReviewEntry { review_id: "r3", stand_id: "stand-1", reviewer: "Bob", reviewer_session_id: "s-b", kind: "ausgefuehrt", result: "pass", created_at: "t3" })
+        let ev_cleared: TaskStandEvaluation = evaluate_task_stand(fail_stands, fail_revs, [], Option.Some("stand-1"), Option.None)
+        assert !ev_cleared.has_open_fail
+        assert ev_cleared.independent_executed is .Some("pass")
+
+        // Edit & delete preserve append-only stand/review/approval history
+        let edit_req: http.Request = vm_request(
+            http.Method.Post,
+            "/v1/messages/message-1/edit",
+            "Authorization: Bearer a-tok\r\nContent-Type: application/json\r\n",
+            "{\"content\":\"Edited task text\"}",
+        )
+        assert local_dispatch_area52(router, mut registry, mut tokens, mut messages, mut files, mut edit_req).status == 200u16
+        let del_req: http.Request = vm_request(
+            http.Method.Post,
+            "/v1/messages/message-1/delete",
+            "Authorization: Bearer op-tok\r\n",
+            "",
+        )
+        assert local_dispatch_area52(router, mut registry, mut tokens, mut messages, mut files, mut del_req).status == 200u16
+        if get_message(messages, "message-1") is .Some(m6) {
+            assert m6.deleted
+            assert m6.task_stands.len() == 2u64
+            assert m6.task_reviews.len() == 2u64
+            assert m6.task_approvals.len() == 2u64
+        } else {
+            assert false
+        }
+        let _ = (op, alice, bob)
+    }
+}

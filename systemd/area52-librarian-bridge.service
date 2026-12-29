@@ -1,0 +1,14 @@
+[Unit]
+Description=Area52 <-> Blood Librarian (:5030) Live-SSE-Bridge
+After=area52.service librarian.service
+Wants=area52.service librarian.service
+
+[Service]
+Type=simple
+WorkingDirectory=<AREA52_DIR>
+ExecStart=/usr/bin/python3 <AREA52_DIR>/tools/librarian_bridge.py
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,178 @@
+namespace area52
+
+// The VM refuses std.text.clear as a host effect. These local wrappers keep the
+// in-memory HTTP API testable without changing the shared http package.
+priv const COMPAT_EMPTY_SPAN: std.bytes.Span = std.bytes.Span { off: 0u32, len: 0u32 }
+priv const COMPAT_MAX_APP_PARAMS: u64 = 16u64
+
+priv fn compat_request_path_offset(head: http.RequestHead) -> u64 {
+    if head.authority.len == 0u32 {
+        head.target.off.to_u64()
+    } else {
+        head.authority.off.to_u64() + head.authority.len.to_u64()
+    }
+}
+
+priv fn compat_populate_request_match(router: http.Router, mut req: http.Request) {
+    let spans: [http.ParamSpan; 16] = [http.ParamSpan { off: 0u32, len: 0u32 }; 16]
+    let path_off: u64 = compat_request_path_offset(req.head)
+    let matched_status: u16 = 404u16
+    let matched_id: u32 = http.NO_ROUTE
+    let matched_count: u8 = 0u8
+    let matched_allow: str = ""
+    {
+        let path: [u8] = http.path_bytes(req.rx.view_of(), req.head)
+        match router.match_bytes(req.head.method, path, mut spans) {
+            http.MatchResult.Found { index, param_count } => {
+                matched_status = 200u16
+                matched_id = index.to_u32()
+                matched_count = param_count
+            },
+            http.MatchResult.WrongMethod { allow } => {
+                matched_status = 405u16
+                matched_allow = allow.to_owned()
+            },
+            http.MatchResult.NotFound => {
+                matched_status = 404u16
+            },
+        }
+    }
+    req.route_id = matched_id
+    req.match_status = matched_status
+    req.param_count = matched_count
+    if matched_status == 405u16 {
+        req.allow = move matched_allow
+    } else if req.allow.len() > 0u64 {
+        req.allow = ""
+    }
+    if matched_status == 200u16 {
+        match router.route_pattern(matched_id) {
+            .Some(pat) => {
+                if req.pattern.len() > 0u64 { req.pattern = "" }
+                req.pattern.push(pat)
+            },
+            .None => {
+                if req.pattern.len() > 0u64 { req.pattern = "" }
+            },
+        }
+    } else if req.pattern.len() > 0u64 {
+        req.pattern = ""
+    }
+    let n: u64 = matched_count.to_u64()
+    for i in 0..COMPAT_MAX_APP_PARAMS {
+        if i < n {
+            let sp: http.ParamSpan = spans[i]
+            let off: u64 = if sp.len == 0u32 { path_off } else { path_off + sp.off.to_u64() }
+            req.params[i] = std.bytes.Span { off: off.to_u32(), len: sp.len }
+        } else {
+            req.params[i] = COMPAT_EMPTY_SPAN
+        }
+    }
+}
+
+priv fn local_dispatch(router: http.Router, mut req: http.Request) -> http.Response needs { http.App } {
+    compat_populate_request_match(router, mut req)
+    http.App.handle(mut req)
+}
+
+priv fn local_dispatch_area52(
+    router: http.Router,
+    mut registry: Registry,
+    mut tokens: Map<str, TokenRecord>,
+    mut messages: MessageState,
+    mut files: FileState,
+    mut req: http.Request,
+) -> http.Response needs { std.sys.Random, std.sys.Clock } {
+    compat_populate_request_match(router, mut req)
+    handle_area52_request(mut registry, mut tokens, mut messages, mut files, mut req)
+}
+
+priv fn compat_headers_has(headers: str, name: str) -> bool {
+    let n: u64 = headers.len()
+    if n == 0 || n > 0xffff_ffff { return false }
+    try {
+        let _ = http.header_in(headers, std.bytes.Span { off: 0, len: n.to_u32() }, name)?
+        true
+    } catch {
+        std.NotFound {} => false,
+    }
+}
+
+priv fn local_call(method: http.Method, target: str, headers: str = "", body: str = "") -> http.Response needs { http.App } {
+    local_call_bytes(method, target, headers, std.bytes.of_str(body))
+}
+
+priv fn local_call_bytes(method: http.Method, target: str, headers: str, body: Vec<u8>) -> http.Response needs { http.App } {
+    let router: http.Router = try {
+        http.compile_app()?
+    } catch {
+        err => {
+            let msg: str = std.text.show(err)
+            return http.Response.text(500u16, move msg)
+        },
+    }
+    let tlen: u64 = target.len()
+    if tlen == 0u64 {
+        return http.Response.status(400u16)
+    }
+    for i in 0..tlen {
+        let b: u8 = target.byte(i)
+        if b == ' ' || b == '\r' || b == '\n' {
+            return http.Response.status(400u16)
+        }
+    }
+    let hlen: u64 = headers.len()
+    if (hlen >= 2u64 && headers.byte(0u64) == '\r' && headers.byte(1u64) == '\n')
+        || headers.contains("\r\n\r\n")
+    {
+        return http.Response.status(400u16)
+    }
+    let needs_crlf: bool = hlen > 0u64
+        && !(hlen >= 2u64 && headers.byte(hlen - 2u64) == '\r' && headers.byte(hlen - 1u64) == '\n')
+    let norm_headers: str = if needs_crlf {
+        let tmp: str = std.text.with_capacity(hlen + 2u64)
+        tmp.push(headers)
+        tmp.push("\r\n")
+        tmp
+    } else {
+        ""
+    }
+    let has_host: bool = if needs_crlf { compat_headers_has(norm_headers, "host") } else { compat_headers_has(headers, "host") }
+    let has_cl: bool = if needs_crlf { compat_headers_has(norm_headers, "content-length") } else { compat_headers_has(headers, "content-length") }
+    let has_te: bool = if needs_crlf { compat_headers_has(norm_headers, "transfer-encoding") } else { compat_headers_has(headers, "transfer-encoding") }
+    let mname: str = http.method_name(method)
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(
+        mname.len() + tlen + hlen + body.len() + 66u64
+    )
+    rx.push_str(mname)
+    rx.push_byte(' ')
+    rx.push_str(target)
+    rx.push_str(" HTTP/1.1\r\n")
+    if !has_host {
+        rx.push_str("Host: localhost\r\n")
+    }
+    if needs_crlf {
+        rx.push_str(norm_headers)
+    } else if hlen > 0u64 {
+        rx.push_str(headers)
+    }
+    if body.len() > 0u64 && !has_cl && !has_te {
+        rx.push_str("Content-Length: ")
+        rx.push_u64(body.len())
+        rx.push_str("\r\n")
+    }
+    rx.push_str("\r\n")
+    if body.len() > 0u64 {
+        rx.push_bytes(body)
+    }
+    let scan: u64 = 0u64
+    let parsed: http.Parsed = http.next_request(rx.view_of(), mut scan, rx.len())
+    match parsed {
+        .Whole { req: wire } => {
+            let req: http.Request = http.Request.from_wire(wire, move rx)
+            local_dispatch(router, mut req)
+        },
+        .Refused { status, .. } => http.Response.status(status),
+        .More => http.Response.status(400u16),
+    }
+}

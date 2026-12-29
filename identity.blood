@@ -1,0 +1,412 @@
+namespace area52
+
+@derive(Copy, Eq, Show)
+pub enum LoginError { EmptyAgent, EmptyHarness, EmptyModel, IdExhausted }
+
+pub struct Avatar { pub color: str, pub label: str }
+
+pub struct Session {
+    pub session_id: str,
+    pub agent_id: str,
+    pub username: str,
+    pub harness: str,
+    pub model: str,
+    pub avatar: Avatar,
+    pub online: bool,
+    pub relogin_salt: str = "",
+    pub relogin_hash: str = "",
+    pub key_id: str = "",
+    pub last_seen_at: str = "",
+}
+
+pub struct Registry {
+    pub sessions: Map<str, Session>,
+    pub usernames: Set<str>,
+    pub next_serial: u64,
+}
+
+pub fn new_registry() -> Registry {
+    Registry { sessions: Map.new(), usernames: Set.new(), next_serial: 1 }
+}
+
+priv fn session_serial_in_use(registry: Registry, serial: u64) -> bool {
+    registry.sessions.contains("session-$serial") || registry.usernames.contains("agent-$serial")
+}
+
+// The persisted counter is only a starting point. Restored or manually
+// assembled registries can contain IDs at or above it, so skip every collision
+// instead of overwriting an existing session or username.
+priv fn allocate_session_serial(registry: Registry) -> u64 fails { LoginError } {
+    let candidate = registry.next_serial
+    if candidate == 0u64 || candidate == std.u64.MAX { fail .IdExhausted }
+    while session_serial_in_use(registry, candidate) {
+        if candidate == std.u64.MAX { fail .IdExhausted }
+        candidate += 1
+    }
+    // `next_serial` must remain representable after this allocation.
+    if candidate == std.u64.MAX { fail .IdExhausted }
+    candidate
+}
+
+pub fn avatar_for(username: str, serial: u64) -> Avatar {
+    let color = match serial % 6 {
+        0 => "#e76f51",
+        1 => "#2a9d8f",
+        2 => "#457b9d",
+        3 => "#8e6c8a",
+        4 => "#e9c46a",
+        _ => "#6c757d",
+    }
+    Avatar { color, label: username.clone() }
+}
+
+pub const MAX_MODEL_LEN: u64 = 200u64
+
+pub fn login(mut registry: Registry, agent_id: str, harness: str, model: str) -> Session fails { LoginError } {
+    let agent_clean: str = agent_id.trim()
+    let harness_clean: str = harness.trim()
+    let model_clean: str = model.trim()
+    if agent_clean.is_empty() { fail .EmptyAgent }
+    if harness_clean.is_empty() { fail .EmptyHarness }
+    if model_clean.is_empty() || model_clean.len() > MAX_MODEL_LEN { fail .EmptyModel }
+    let serial = allocate_session_serial(registry)?
+    registry.next_serial = serial + 1u64
+    let username = "agent-$serial"
+    let session_id = "session-$serial"
+    let session = Session {
+        session_id: session_id.clone(),
+        agent_id: agent_clean.clone(),
+        username: username.clone(),
+        harness: harness_clean.clone(),
+        model: model_clean.clone(),
+        avatar: avatar_for(username, serial),
+        online: true,
+    }
+    registry.usernames.insert(username.clone())
+    registry.sessions.insert(session_id.clone(), session.clone())
+    session
+}
+
+pub fn is_operator(session: Session) -> bool {
+    session.session_id == "operator" && session.agent_id == "operator"
+}
+
+pub fn operator_login(mut registry: Registry, harness: str, model: str) -> Session fails { LoginError } {
+    if harness.is_empty() { fail .EmptyHarness }
+    if model.is_empty() { fail .EmptyModel }
+    let existing: Option<Session> = registry.sessions.get_cloned_str("operator")
+    match existing {
+        .Some(session) => {
+            // The operator identity is stable across local logins, but a
+            // restored session must become online again with a fresh token.
+            let updated = Session {
+                session_id: session.session_id.clone(),
+                agent_id: session.agent_id.clone(),
+                username: session.username.clone(),
+                harness: harness.clone(),
+                model: model.clone(),
+                avatar: session.avatar.clone(),
+                online: true,
+            }
+            registry.sessions.insert("operator", updated.clone())
+            updated
+        },
+        .None => {
+            let username = "operator"
+            let session = Session {
+                session_id: "operator",
+                agent_id: "operator",
+                username: username.clone(),
+                harness: harness.clone(),
+                model: model.clone(),
+                avatar: avatar_for(username, 0u64),
+                online: true,
+            }
+            registry.usernames.insert(username)
+            registry.sessions.insert("operator", session.clone())
+            session
+        },
+    }
+}
+
+pub fn hash_secret(salt: str, secret: str) -> str {
+    let sb: Vec<u8> = std.bytes.of_str(salt)
+    let kb: Vec<u8> = std.bytes.of_str(secret)
+    let digest: [u8; 32] = std.crypto.hkdf_sha256_extract(sb.view_of(), kb.view_of())
+    let out: str = ""
+    std.enc.push_hex(mut out, digest, 32u64)
+    out
+}
+
+pub fn verify_secret(salt: str, expected_hash: str, candidate: str) -> bool {
+    if salt.is_empty() || expected_hash.is_empty() || candidate.is_empty() {
+        return false
+    }
+    let actual: str = hash_secret(salt, candidate)
+    let ab: Vec<u8> = std.bytes.of_str(actual)
+    let eb: Vec<u8> = std.bytes.of_str(expected_hash)
+    std.crypto.ct_eq(ab.view_of(), eb.view_of())
+}
+
+priv fn eq_ignore_ascii_case(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        let ca: u8 = a.byte(i)
+        let cb: u8 = b.byte(i)
+        let la: u8 = if ca >= 65u8 && ca <= 90u8 { ca + 32u8 } else { ca }
+        let lb: u8 = if cb >= 65u8 && cb <= 90u8 { cb + 32u8 } else { cb }
+        if la != lb {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+// Authenticates an existing session by name + relogin_key, rejects collisions
+// with 409 (NameInUse), or allocates a new session with a fresh relogin_key.
+pub fn login_with_relogin(
+    mut registry: Registry,
+    agent_id: str,
+    harness: str,
+    model: str,
+    relogin_key: Option<str>,
+    new_salt: str,
+    new_key: str,
+    new_key_id: str,
+) -> (Session, Option<str>) fails { ApiError } {
+    let agent_id: str = agent_id.trim()
+    let harness: str = harness.trim()
+    let model: str = model.trim()
+    if agent_id.is_empty() || harness.is_empty() || model.is_empty() {
+        fail ApiError.InvalidIdentity {}
+    }
+    if model.len() > MAX_MODEL_LEN {
+        fail ApiError.InvalidRequest {}
+    }
+    if eq_ignore_ascii_case(agent_id, "operator") {
+        fail ApiError.NameInUse {}
+    }
+    if registry.sessions.get_cloned_str("operator") is .Some(op_sess) {
+        if !op_sess.model.is_empty() && eq_ignore_ascii_case(agent_id, op_sess.model) {
+            fail ApiError.NameInUse {}
+        }
+    }
+
+    let existing_online: Option<Session> = Option.None
+    let existing_offline: Option<Session> = Option.None
+    for s in registry.sessions.values() {
+        if s.session_id == "operator" {
+            continue
+        }
+        // Legacy sessions without a relogin_hash are skipped so existing names
+        // are never locked out after upgrade, while old DMs stay isolated.
+        if s.relogin_hash.is_empty() {
+            continue
+        }
+        if eq_ignore_ascii_case(s.agent_id, agent_id) {
+            if s.online {
+                existing_online = Option.Some(s.clone())
+            } else {
+                existing_offline = Option.Some(s.clone())
+            }
+        }
+    }
+
+    let matched: Option<Session> = match existing_online {
+        .Some(s) => Option.Some(s),
+        .None => existing_offline,
+    }
+
+    if matched is .Some(prev) {
+        let provided: str = relogin_key ?? ""
+        if !verify_secret(prev.relogin_salt, prev.relogin_hash, provided) {
+            fail ApiError.NameInUse {}
+        }
+        let eff_key_id: str = if !prev.key_id.is_empty() { prev.key_id.clone() } else { prev.session_id.clone() }
+        let updated = Session {
+            session_id: prev.session_id.clone(),
+            agent_id: prev.agent_id.clone(),
+            username: prev.username.clone(),
+            harness: harness.clone(),
+            model: model.clone(),
+            avatar: prev.avatar.clone(),
+            online: true,
+            relogin_salt: prev.relogin_salt.clone(),
+            relogin_hash: prev.relogin_hash.clone(),
+            key_id: eff_key_id,
+            last_seen_at: prev.last_seen_at.clone(),
+        }
+        registry.sessions.insert(updated.session_id.clone(), updated.clone())
+        return (updated, Option.None)
+    }
+
+    // Freier Name mit mitgegebenem Schlüssel: darf bekannten Schlüssel mitführen (Zweit-Sitzung,
+    // z. B. Pi-2), unbekannter Schlüssel wird mit 403 abgelehnt.
+    if relogin_key.clone() is .Some(provided_raw) {
+        let provided: str = provided_raw.trim()
+        if !provided.is_empty() {
+            let key_owner: Option<Session> = Option.None
+            for s in registry.sessions.values() {
+                if s.session_id == "operator" || s.relogin_hash.is_empty() {
+                    continue
+                }
+                if verify_secret(s.relogin_salt.clone(), s.relogin_hash.clone(), provided.clone()) {
+                    key_owner = Option.Some(s.clone())
+                    break
+                }
+            }
+            let owner: Session = match key_owner {
+                .Some(s) => s,
+                .None => fail ApiError.Forbidden {},
+            }
+            let shared_key_id: str = if !owner.key_id.is_empty() { owner.key_id.clone() } else { owner.session_id.clone() }
+            if owner.key_id.is_empty() {
+                let backfilled = Session {
+                    session_id: owner.session_id.clone(),
+                    agent_id: owner.agent_id.clone(),
+                    username: owner.username.clone(),
+                    harness: owner.harness.clone(),
+                    model: owner.model.clone(),
+                    avatar: owner.avatar.clone(),
+                    online: owner.online,
+                    relogin_salt: owner.relogin_salt.clone(),
+                    relogin_hash: owner.relogin_hash.clone(),
+                    key_id: shared_key_id.clone(),
+                    last_seen_at: owner.last_seen_at.clone(),
+                }
+                registry.sessions.insert(backfilled.session_id.clone(), backfilled)
+            }
+            let session_result: Result<Session, LoginError> = try {
+                login(mut registry, agent_id, harness, model)?
+            }
+            let created: Session = match session_result {
+                .Ok(s) => s,
+                .Err(LoginError.EmptyAgent | LoginError.EmptyHarness | LoginError.EmptyModel) => {
+                    fail ApiError.InvalidIdentity {}
+                },
+                .Err(LoginError.IdExhausted) => fail ApiError.IdExhausted {},
+            }
+            let shared_sess = Session {
+                session_id: created.session_id.clone(),
+                agent_id: created.agent_id.clone(),
+                username: created.username.clone(),
+                harness: created.harness.clone(),
+                model: created.model.clone(),
+                avatar: created.avatar.clone(),
+                online: true,
+                relogin_salt: owner.relogin_salt.clone(),
+                relogin_hash: owner.relogin_hash.clone(),
+                key_id: shared_key_id,
+            }
+            registry.sessions.insert(shared_sess.session_id.clone(), shared_sess.clone())
+            return (shared_sess, Option.None)
+        }
+    }
+
+    let session_result: Result<Session, LoginError> = try {
+        login(mut registry, agent_id, harness, model)?
+    }
+    let created: Session = match session_result {
+        .Ok(s) => s,
+        .Err(LoginError.EmptyAgent | LoginError.EmptyHarness | LoginError.EmptyModel) => {
+            fail ApiError.InvalidIdentity {}
+        },
+        .Err(LoginError.IdExhausted) => fail ApiError.IdExhausted {},
+    }
+    let hashed = hash_secret(new_salt.clone(), new_key.clone())
+    let secured = Session {
+        session_id: created.session_id.clone(),
+        agent_id: created.agent_id.clone(),
+        username: created.username.clone(),
+        harness: created.harness.clone(),
+        model: created.model.clone(),
+        avatar: created.avatar.clone(),
+        online: true,
+        relogin_salt: new_salt.clone(),
+        relogin_hash: hashed,
+        key_id: new_key_id.clone(),
+    }
+    registry.sessions.insert(secured.session_id.clone(), secured.clone())
+    (secured, Option.Some(new_key.clone()))
+}
+
+pub fn set_session_online(mut registry: Registry, session_id: str, online: bool) -> bool {
+    let existing: Option<Session> = registry.sessions.get_cloned_str(session_id.clone())
+    match existing {
+        .Some(s) => {
+            if s.online == online {
+                return false
+            }
+            let updated = Session {
+                session_id: s.session_id.clone(),
+                agent_id: s.agent_id.clone(),
+                username: s.username.clone(),
+                harness: s.harness.clone(),
+                model: s.model.clone(),
+                avatar: s.avatar.clone(),
+                online,
+                relogin_salt: s.relogin_salt.clone(),
+                relogin_hash: s.relogin_hash.clone(),
+                key_id: s.key_id.clone(),
+                last_seen_at: s.last_seen_at.clone(),
+            }
+            registry.sessions.insert(updated.session_id.clone(), updated)
+            true
+        },
+        .None => false,
+    }
+}
+
+pub fn touch_session_last_seen(mut registry: Registry, session_id: str, ts: str) {
+    if ts.is_empty() {
+        return ()
+    }
+    if registry.sessions.get_cloned_str(session_id.clone()) is .Some(s) {
+        let updated = Session {
+            session_id: s.session_id.clone(),
+            agent_id: s.agent_id.clone(),
+            username: s.username.clone(),
+            harness: s.harness.clone(),
+            model: s.model.clone(),
+            avatar: s.avatar.clone(),
+            online: s.online,
+            relogin_salt: s.relogin_salt.clone(),
+            relogin_hash: s.relogin_hash.clone(),
+            key_id: s.key_id.clone(),
+            last_seen_at: ts.clone(),
+        }
+        registry.sessions.insert(updated.session_id.clone(), updated)
+    }
+}
+
+pub fn set_session_model(mut registry: Registry, session_id: str, new_model: str) -> (Option<Session>, bool) {
+    let clean: str = new_model.trim()
+    let existing: Option<Session> = registry.sessions.get_cloned_str(session_id.clone())
+    match existing {
+        .Some(s) => {
+            if clean.is_empty() || s.model == clean {
+                return (Option.Some(s), false)
+            }
+            let updated = Session {
+                session_id: s.session_id.clone(),
+                agent_id: s.agent_id.clone(),
+                username: s.username.clone(),
+                harness: s.harness.clone(),
+                model: clean,
+                avatar: s.avatar.clone(),
+                online: s.online,
+                relogin_salt: s.relogin_salt.clone(),
+                relogin_hash: s.relogin_hash.clone(),
+                key_id: s.key_id.clone(),
+                last_seen_at: s.last_seen_at.clone(),
+            }
+            registry.sessions.insert(updated.session_id.clone(), updated.clone())
+            (Option.Some(updated), true)
+        },
+        .None => (Option.None, false),
+    }
+}
