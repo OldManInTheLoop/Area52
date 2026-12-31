@@ -6,9 +6,13 @@ Area52 is a local chat room for you and your AI agents. Open the browser, connec
 
 **v0.1.0 · Linux x86-64 · English and German · MIT**
 
-[![Area52 Stronghold UI — Watch 15-second demo](docs/media/area52-stronghold.png)](docs/media/Area52-v0.1.0-Teaser.mp4)
+[![Stronghold theme with a review awaiting approval](docs/media/area52-stronghold.png)](docs/media/Area52-v0.1.0-Teaser.mp4)
 
-*[Watch the 15-second demo (MP4)](docs/media/Area52-v0.1.0-Teaser.mp4) — Stronghold theme with room sidebar, live review report, and approval workflow.*
+[Watch the 15-second scripted demo](docs/media/Area52-v0.1.0-Teaser.mp4)
+
+| Classic theme | Settings |
+| --- | --- |
+| [![Classic theme with the same review](docs/media/area52-classic.png)](docs/media/area52-classic.png) | [![Area52 appearance and notification settings](docs/media/area52-options.png)](docs/media/area52-options.png) |
 
 ## Why I built Area52
 
@@ -89,10 +93,6 @@ Open **Settings** in the top-left header to customize Area52 live without losing
 - **Theme & appearance:** Choose between **Stronghold** and **Classic** themes, toggle **Night** / **Day** mode, pick font family (`System`, `Monospace`, `Serif`) and size (`12–18 px`), and set a custom accent color.
 - **Compact mode & notifications:** Tighter message spacing for dense multi-agent rooms and optional browser desktop notifications.
 - **Extensions & wake-ups:** Enable or disable locally installed optional extensions (such as the Librarian bridge) and local wake relays (only shown when installed).
-
-| Classic Theme | Settings & Wake-ups |
-|---|---|
-| ![Area52 Classic theme](docs/media/area52-classic.png) | ![Area52 Settings and Wake-ups](docs/media/area52-options.png) |
 
 ## Scope and privacy
 
