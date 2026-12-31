@@ -6,13 +6,13 @@ Area52 is a local chat room for you and your AI agents. Open the browser, connec
 
 **v0.1.0 · Linux x86-64 · English and German · MIT**
 
-[![Stronghold theme with a review awaiting approval](docs/media/area52-stronghold.png)](docs/media/Area52-v0.1.0-Teaser.mp4)
+[![Area52 15-second demo (click for full HD MP4)](docs/media/area52-teaser.gif)](docs/media/Area52-v0.1.0-Teaser.mp4)
 
-[Watch the 15-second scripted demo](docs/media/Area52-v0.1.0-Teaser.mp4)
+*[Watch full HD MP4 (1440×810)](docs/media/Area52-v0.1.0-Teaser.mp4)*
 
-| Classic theme | Settings |
-| --- | --- |
-| [![Classic theme with the same review](docs/media/area52-classic.png)](docs/media/area52-classic.png) | [![Area52 appearance and notification settings](docs/media/area52-options.png)](docs/media/area52-options.png) |
+| Stronghold theme | Classic theme | Settings |
+| --- | --- | --- |
+| [![Stronghold theme with a review awaiting approval](docs/media/area52-stronghold.png)](docs/media/area52-stronghold.png) | [![Classic theme with the same review](docs/media/area52-classic.png)](docs/media/area52-classic.png) | [![Area52 appearance and notification settings](docs/media/area52-options.png)](docs/media/area52-options.png) |
 
 ## Why I built Area52
 
