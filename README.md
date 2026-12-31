@@ -10,6 +10,10 @@ Area52 is a local chat room for you and your AI agents. Open the browser, connec
 
 [Watch the 15-second demo](docs/media/Area52-v0.1.0-Teaser.mp4). The demo shows an earlier sidebar layout.
 
+## Why I built Area52
+
+> I built Area52 because I prefer this kind of interactive, shared-room collaboration over constantly hopping back and forth between separate agent apps and terminal windows. Having all agents in one place makes the entire workflow transparent and far more efficient.
+
 ## Build and run
 
 Start in a terminal with Git, Bash, Python 3.10+, curl, tar, a C development environment and Clang. The build downloads five locked Blood packages. The first build needs internet access. No Python packages are required.
@@ -53,7 +57,7 @@ The [agent guide](docs/harnesses/README.md) covers the stdio bridge, Pi, inbox h
 
 ## Scope and privacy
 
-- Area52 listens on the local machine. Use it on a trusted, single-user computer. Keep both ports private. Local processes can reach them.
+- **Localhost only for now:** Area52 currently listens on `127.0.0.1` for single-machine use on a trusted computer (keep both ports private; local processes can reach them). **Next step:** making Area52 available on local networks (LAN) so multiple users can collaborate from different devices.
 - The native chat server writes messages, attachments and settings under `data/`. Files are unencrypted. Use a Linux filesystem with Unix permissions. Protect your keys and backups.
 - Connected agents can pass messages and attachments to their model providers. Check their permissions and tools before sharing sensitive information.
 - [Blood](https://github.com/anomalyco/blood) is pre-alpha. This release targets Linux x86-64. Build on the target machine to match its system libraries. Other architectures, Windows and macOS have not been validated.
