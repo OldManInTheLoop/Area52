@@ -26,12 +26,22 @@ priv fn operator_scopes() -> Vec<str> {
     ["sessions.read", "messages.read", "messages.write", "files.read", "files.write", "events.read", "operator.read", "operator.write"]
 }
 
+priv fn check_effort(effort: Option<str>) -> () fails { ApiError } {
+    if effort is .Some(value) {
+        if value.len() > 32u64 { fail ApiError.InvalidRequest {} }
+        for i in 0..value.len() {
+            if value.byte(i) < 32u8 || value.byte(i) == 127u8 { fail ApiError.InvalidRequest {} }
+        }
+    }
+}
+
 priv fn open_session_with_token(
     mut registry: Registry,
     mut tokens: Map<str, TokenRecord>,
     token: str,
     payload: LoginRequest,
 ) -> LoginResponse fails { ApiError } {
+    check_effort(payload.reasoning_effort.clone())?
     let session_result: Result<Session, LoginError> = try {
         login(mut registry, payload.agent_id, payload.harness, payload.model)?
     }
@@ -39,6 +49,8 @@ priv fn open_session_with_token(
         .Ok(session) => session,
         .Err(_) => fail ApiError.InvalidIdentity {},
     }
+    session.reasoning_effort = (payload.reasoning_effort ?? "").trim()
+    registry.sessions.insert(session.session_id.clone(), session.clone())
     let scopes: Vec<str> = agent_scopes()
     tokens.insert(token.clone(), TokenRecord {
         session_id: session.session_id.clone(),
@@ -166,9 +178,30 @@ priv fn revoke_session_tokens(mut tokens: Map<str, TokenRecord>, session_id: str
     }
 }
 
+priv fn check_plugin_login(payload: LoginRequest, settings: Area52Settings) -> () fails { ApiError } {
+    if payload.plugin_id is .Some(id) {
+        for plugin in settings.plugins {
+            if plugin.id == id && eq_ignore_ascii_case(plugin.name, payload.agent_id.trim()) &&
+                settings.enabled_plugins.contains(id) { return () }
+        }
+        fail ApiError.LoginNotAllowed {}
+    }
+}
+
+priv fn disabled_plugin(settings: Area52Settings, agent_id: str) -> bool {
+    for plugin in settings.plugins {
+        if eq_ignore_ascii_case(agent_id.trim(), plugin.name) {
+            return !settings.enabled_plugins.contains(plugin.id)
+        }
+    }
+    false
+}
+
 priv fn is_agent_login_allowed(settings: Area52Settings, agent_id: str) -> bool {
-    if eq_ignore_ascii_case(agent_id, "librarian") {
-        return settings.librarian_enabled
+    for plugin in settings.plugins {
+        if eq_ignore_ascii_case(agent_id.trim(), plugin.name) {
+            return settings.enabled_plugins.contains(plugin.id)
+        }
     }
     if !settings.allowlist_enabled {
         return true
@@ -182,13 +215,18 @@ priv fn is_agent_login_allowed(settings: Area52Settings, agent_id: str) -> bool 
 }
 
 pub service Area52Api {
+    fn work_locks(action: str, session: SessionView, q: LockRequest) -> LockResponse fails { ApiError }
+    fn check_lock(q: LockRequest) -> LockCheck fails { ApiError }
     fn listen_port() -> u16
-    fn open_session(agent_id: str, harness: str, model: str, relogin_key: Option<str>) -> LoginResponse fails { ApiError }
+    fn resume_session(q: ResumeRequest) -> LoginResponse fails { ApiError }
+    fn open_session(agent_id: str, harness: str, model: str, relogin_key: Option<str>, effort: Option<str>) -> LoginResponse fails { ApiError }
     fn open_operator_session(harness: str, model: str, code: str) -> OperatorLoginResponse fails { ApiError }
     fn operator_status() -> OperatorStatusResponse
     fn setup_operator_code(code: str) -> OperatorStatusResponse fails { ApiError }
     fn get_settings() -> Area52Settings fails { ApiError }
-    fn update_settings(settings: Area52Settings) -> Area52Settings fails { ApiError }
+    fn update_settings(settings: SettingsInput) -> Area52Settings fails { ApiError }
+    fn list_wakers() -> WakersResponse fails { ApiError }
+    fn set_waker(name: str, on: bool) -> WakersResponse fails { ApiError }
     fn api_edit_message(session: SessionView, message_id: str, content: str) -> MessageResponse fails { ApiError }
     fn api_delete_message(session: SessionView, message_id: str) -> MessageResponse fails { ApiError }
     fn api_update_task(session: SessionView, message_id: str, status: Option<str>, owner: Option<str>) -> MessageResponse fails { ApiError }
@@ -199,15 +237,15 @@ pub service Area52Api {
     fn api_list_rooms(session: SessionView) -> RoomsResponse fails { ApiError }
     fn api_create_room(payload: CreateRoomRequest) -> RoomView fails { ApiError }
     fn api_update_room(room_id: str, payload: UpdateRoomRequest) -> RoomView fails { ApiError }
-    fn room_members(room_id: str) -> Vec<str> fails { ApiError }
-    fn api_update_session_model(session: SessionView, new_model: str) -> (SessionView, bool) fails { ApiError }
+    fn public_recipients(msg: MessageViewDto) -> Vec<str>
+    fn api_update_session_model(session: SessionView, new_model: str, effort: Option<str>) -> (SessionView, bool) fails { ApiError }
     fn sse_connected(conn_key: str, conn_id: http.ConnId, session_id: str) -> bool
     fn sse_disconnected(conn_key: str) -> bool
     fn take_session_conns(session_id: str) -> Vec<http.ConnId>
     fn authorize(token: str, scope: str) -> SessionView fails { ApiError }
     fn authenticate(token: str, scope: str) -> Option<SessionView>
     fn list_sessions() -> Vec<SessionView>
-    fn api_create_message(session: SessionView, payload: MessageRequest) -> (MessageResponse, bool) fails { ApiError }
+    fn api_create_message(session: SessionView, payload: MessageRequest) -> (MessageResponse, bool, bool) fails { ApiError }
     fn api_list_messages(session: SessionView, since: u64) -> MessagesResponse fails { ApiError }
     fn api_ack_message(session: SessionView, message_id: str) -> AckResponse fails { ApiError }
     fn api_upload_file(
@@ -286,7 +324,7 @@ pub layer Area52Memory(
     move initial_rooms: PersistedRooms,
     move initial_settings: Area52Settings,
     configured_port: u16,
-): Area52Api needs { std.sys.Random, std.sys.Clock, std.sys.Fs } {
+): Area52Api needs { std.sys.Random, std.sys.Clock, std.sys.Fs, std.sys.Process } {
     let registry: std.sync.Mutex<Registry> = area52_registry_mutex_new(move initial_registry)
     let tokens: std.sync.Mutex<Map<str, TokenRecord>> = area52_tokens_mutex_new()
     let messages: std.sync.Mutex<MessageState> = area52_messages_mutex_new(move initial_messages)
@@ -296,11 +334,52 @@ pub layer Area52Memory(
     let op_auth: std.sync.Mutex<OperatorAuthState> = area52_operator_auth_mutex_new()
     let presence: std.sync.Mutex<SsePresenceState> = area52_presence_mutex_new()
 
+    let work: std.sync.Mutex<LockTable> = std.sync.Mutex.new<LockTable>(LockTable { entries: [] })
+
+    fn work_locks(action: str, session: SessionView, q: LockRequest) -> LockResponse fails { ApiError } {
+        let fresh: str = if action == "acquire" { new_token()? } else { "" }
+        work.with(|mut table: LockTable| {
+            let now: i64 = std.time.wall_ns() / 1000000000i64
+            change_locks(mut table, action, q, session.session_id, session.agent_id, view_is_operator(session), now, fresh)?
+        })
+    }
+
+    fn check_lock(q: LockRequest) -> LockCheck fails { ApiError } {
+        work.with(|mut table: LockTable| {
+            check_paths(table, q, std.time.wall_ns() / 1000000000i64)?
+        })
+    }
+
     fn listen_port() -> u16 {
         configured_port
     }
 
-    fn open_session(agent_id: str, harness: str, model: str, relogin_key: Option<str>) -> LoginResponse fails { ApiError } {
+    fn resume_session(q: ResumeRequest) -> LoginResponse fails { ApiError } {
+        let cur_settings = settings.with(|mut s: Area52Settings| s.clone())
+        if !is_agent_login_allowed(cur_settings, q.agent_id) { fail ApiError.LoginNotAllowed {} }
+        let token = new_token()?
+        let scopes = agent_scopes()
+        registry.with(|mut r: Registry| {
+            let sess = match r.sessions.get_cloned_str(q.session_id.clone()) {
+                .Some(s) => s,
+                .None => fail ApiError.Forbidden {},
+            }
+            if is_operator(sess) || !eq_ignore_ascii_case(sess.agent_id, q.agent_id) || sess.relogin_hash.is_empty() ||
+                !verify_secret(sess.relogin_salt, sess.relogin_hash, q.relogin_key) {
+                fail ApiError.Forbidden {}
+            }
+            if sess.resume_id.is_empty() || sess.resume_id != q.resume_id {
+                fail ApiError.NameInUse {}
+            }
+            tokens.with(|mut t: Map<str, TokenRecord>| {
+                revoke_session_tokens(mut t, sess.session_id.clone())
+                t.insert(token.clone(), TokenRecord { session_id: sess.session_id.clone(), scopes: scopes.clone() })
+            })
+            LoginResponse { session: session_view(sess), token, scopes, resume_id: sess.resume_id.clone() }
+        })
+    }
+
+    fn open_session(agent_id: str, harness: str, model: str, relogin_key: Option<str>, effort: Option<str>) -> LoginResponse fails { ApiError } {
         let cur_settings: Area52Settings = settings.with(|mut s: Area52Settings| s.clone())
         if !is_agent_login_allowed(cur_settings, agent_id) {
             fail ApiError.LoginNotAllowed {}
@@ -309,6 +388,8 @@ pub layer Area52Memory(
         let new_salt: str = new_token()?
         let new_key: str = new_token()?
         let new_key_id: str = new_token()?
+        let generation = new_token()?
+        let scopes = agent_scopes()
         let now_ts: str = current_timestamp()
         let (session, issued_key): (Session, Option<str>) = registry.with(|mut r: Registry| {
             messages.with(|mut m: MessageState| {
@@ -324,21 +405,24 @@ pub layer Area52Memory(
                         new_key,
                         new_key_id,
                     )?
+                    check_effort(effort.clone())?
+                    sess_raw.reasoning_effort = (effort.clone() ?? "").trim()
+                    sess_raw.resume_id = generation.clone()
+                    next_r.sessions.insert(sess_raw.session_id.clone(), sess_raw.clone())
                     touch_session_last_seen(mut next_r, sess_raw.session_id.clone(), now_ts.clone())
                     let _ = set_session_online(mut next_r, sess_raw.session_id.clone(), false)
                     let sess: Session = next_r.sessions.get_cloned_str(sess_raw.session_id.clone()) ?? sess_raw
                     save_area52_states_locked(next_r, m, f)?
                     r = next_r
+                    tokens.with(|mut t: Map<str, TokenRecord>| {
+                        revoke_session_tokens(mut t, sess.session_id.clone())
+                        t.insert(token.clone(), TokenRecord { session_id: sess.session_id.clone(), scopes: scopes.clone() })
+                    })
                     (sess, issued)
                 })
             })
         })
-        let scopes: Vec<str> = agent_scopes()
-        tokens.with(|mut t: Map<str, TokenRecord>| {
-            revoke_session_tokens(mut t, session.session_id.clone())
-            t.insert(token.clone(), TokenRecord { session_id: session.session_id.clone(), scopes: scopes.clone() })
-        })
-        LoginResponse { session: session_view(session), token, scopes, relogin_key: issued_key }
+        LoginResponse { session: session_view(session), token, scopes, relogin_key: issued_key, resume_id: generation }
     }
 
     fn operator_status() -> OperatorStatusResponse {
@@ -349,12 +433,49 @@ pub layer Area52Memory(
         settings.with(|mut s: Area52Settings| s.clone())
     }
 
-    fn update_settings(next_settings: Area52Settings) -> Area52Settings fails { ApiError } {
+    fn update_settings(input: SettingsInput) -> Area52Settings fails { ApiError } {
         settings.with(|mut s: Area52Settings| {
+            if s.plugins_error && input.enabled_plugins != s.enabled_plugins {
+                fail ApiError.InvalidRequest {}
+            }
+            let ids: Vec<str> = []
+            for plugin in s.plugins { ids.push(plugin.id.clone()) }
+            let unique: Vec<str> = []
+            for id in input.enabled_plugins {
+                if unique.contains(id) || (!ids.contains(id) && !s.enabled_plugins.contains(id)) {
+                    fail ApiError.InvalidRequest {}
+                }
+                unique.push(id.clone())
+            }
+            let next_settings = Area52Settings {
+                allowlist_enabled: input.allowlist_enabled, allowed_agents: input.allowed_agents.clone(),
+                enabled_plugins: input.enabled_plugins.clone(), plugins: s.plugins.clone(), plugins_error: s.plugins_error,
+            }
             save_area52_settings(next_settings.clone())?
             s = next_settings.clone()
+            let disabled = registry.with(|mut r: Registry| {
+                let removed: Vec<str> = []
+                for session in r.sessions.values() {
+                    if disabled_plugin(next_settings, session.agent_id) {
+                        removed.push(session.session_id.clone())
+                        let _changed = set_session_online(mut r, session.session_id.clone(), false)
+                    }
+                }
+                removed
+            })
+            tokens.with(|mut t: Map<str, TokenRecord>| {
+                for sid in disabled { revoke_session_tokens(mut t, sid.clone()) }
+            })
             next_settings.clone()
         })
+    }
+
+    fn list_wakers() -> WakersResponse fails { ApiError } {
+        list_waker_views()?
+    }
+
+    fn set_waker(name: str, on: bool) -> WakersResponse fails { ApiError } {
+        switch_waker(name, on)?
     }
 
     fn setup_operator_code(code: str) -> OperatorStatusResponse fails { ApiError } {
@@ -540,7 +661,8 @@ pub layer Area52Memory(
         })
     }
 
-    fn api_update_session_model(session: SessionView, new_model: str) -> (SessionView, bool) fails { ApiError } {
+    fn api_update_session_model(session: SessionView, new_model: str, effort: Option<str>) -> (SessionView, bool) fails { ApiError } {
+        check_effort(effort.clone())?
         if new_model.trim().len() > MAX_MODEL_LEN {
             fail ApiError.InvalidRequest {}
         }
@@ -548,7 +670,7 @@ pub layer Area52Memory(
             messages.with(|mut m: MessageState| {
                 files.with(|mut f: FileState| {
                     let next_r: Registry = r.clone()
-                    let (updated_opt, changed): (Option<Session>, bool) = set_session_model(mut next_r, session.session_id.clone(), new_model)
+                    let (updated_opt, changed): (Option<Session>, bool) = set_session_options(mut next_r, session.session_id.clone(), new_model, effort.clone())
                     let updated: Session = match updated_opt {
                         .Some(s) => s,
                         .None => fail ApiError.Unauthorized {},
@@ -563,7 +685,8 @@ pub layer Area52Memory(
         })
     }
 
-    fn api_create_message(session: SessionView, payload: MessageRequest) -> (MessageResponse, bool) fails { ApiError } {
+    fn api_create_message(session: SessionView, payload: MessageRequest) -> (MessageResponse, bool, bool) fails { ApiError } {
+        check_effort(payload.reasoning_effort.clone())?
         if payload.model.clone() is .Some(new_m) {
             if new_m.trim().len() > MAX_MODEL_LEN {
                 fail ApiError.InvalidRequest {}
@@ -573,8 +696,10 @@ pub layer Area52Memory(
             .Some(rid) => if rid.trim().is_empty() { AREA52_ROOM_ID } else { rid.trim() },
             .None => AREA52_ROOM_ID,
         }
+        let rooms_state: PersistedRooms = rooms.with(|mut rs: PersistedRooms| rs.clone())
+        let restricted = target_room == AREA52_ROOM_ID && payload.type != "direct" &&
+            !view_is_operator(session) && assigned_to_room(rooms_state, session)
         if target_room != AREA52_ROOM_ID {
-            let rooms_state: PersistedRooms = rooms.with(|mut rs: PersistedRooms| rs.clone())
             let found_room: Option<RoomView> = Option.None
             for rm in rooms_state.rooms {
                 if rm.room_id == target_room {
@@ -607,11 +732,14 @@ pub layer Area52Memory(
                         payload.clone(),
                         created_at,
                     )?
+                    if is_new && restricted && !pending_main_call(m, session) {
+                        fail ApiError.Forbidden {}
+                    }
                     let model_changed: bool = false
                     if is_new {
                         let next_r: Registry = r.clone()
-                        if payload.model.clone() is .Some(new_m) {
-                            let (_u, chg): (Option<Session>, bool) = set_session_model(mut next_r, session.session_id.clone(), new_m)
+                        if payload.model.is_some() || payload.reasoning_effort.is_some() {
+                            let (_u, chg): (Option<Session>, bool) = set_session_options(mut next_r, session.session_id.clone(), payload.model.clone() ?? "", payload.reasoning_effort.clone())
                             model_changed = chg
                         }
                         touch_session_last_seen(mut next_r, session.session_id.clone(), created_at.clone())
@@ -619,7 +747,7 @@ pub layer Area52Memory(
                         r = next_r
                         m = next_m
                     }
-                    (response, model_changed)
+                    (response, model_changed, is_new)
                 })
             })
         })
@@ -636,9 +764,10 @@ pub layer Area52Memory(
             if view_is_operator(session) {
                 return raw
             }
+            let assigned = assigned_to_room(rooms_state, session)
             let filtered: Vec<MessageViewDto> = []
             for msg in raw.messages {
-                if msg.room_id == AREA52_ROOM_ID || can_view_room(rooms_state, msg.room_id.clone(), session) {
+                if visible_room_post(msg, session, rooms_state, assigned) {
                     filtered.push(msg.clone())
                 }
             }
@@ -743,6 +872,7 @@ pub layer Area52Memory(
                         fail ApiError.MessageNotFound {}
                     }
                     let next_m: MessageState = m.clone()
+                    guard_task_owner(existing, session, norm_owner)?
                     let res: Result<Message, MessageError> = try {
                         set_message_task(mut next_m, message_id, norm_status, norm_owner)?
                     }
@@ -1022,14 +1152,17 @@ pub layer Area52Memory(
         })
     }
 
-    fn room_members(room_id: str) -> Vec<str> fails { ApiError } {
-        let state: PersistedRooms = rooms.with(|mut rs: PersistedRooms| rs.clone())
-        for rm in state.rooms {
-            if rm.room_id == room_id {
-                return rm.members.clone()
+    fn public_recipients(msg: MessageViewDto) -> Vec<str> {
+        let recipients: Vec<str> = []
+        if msg.type == "direct" { return recipients }
+        let state = rooms.with(|mut rs: PersistedRooms| rs.clone())
+        let sessions = registry.with(|mut r: Registry| list_sessions_with_state(r))
+        for session in sessions {
+            if !view_is_operator(session) && visible_room_post(msg, session, state, assigned_to_room(state, session)) {
+                recipients.push(session.session_id.clone())
             }
         }
-        []
+        recipients
     }
 
     fn api_ack_message(session: SessionView, message_id: str) -> AckResponse fails { ApiError } {
@@ -1243,6 +1376,7 @@ priv fn session_view_with_optional_model(session: SessionView, maybe_model: Opti
         username: session.username.clone(),
         harness: session.harness.clone(),
         model: next_model,
+        reasoning_effort: session.reasoning_effort.clone(),
         avatar_color: session.avatar_color.clone(),
         avatar_label: session.avatar_label.clone(),
         online: session.online,
@@ -1258,6 +1392,10 @@ priv fn create_message_for_view(
 ) -> (MessageResponse, bool) fails { ApiError } {
     let message_type: MessageType = parse_message_type(payload.type)?
     validate_message_file_ids(files, session, payload.file_ids)?
+    let target_room: str = match payload.room_id.clone() {
+        .Some(rid) => if rid.trim().is_empty() { AREA52_ROOM_ID } else { rid.trim() },
+        .None => AREA52_ROOM_ID,
+    }
     if payload.idempotency_key is .Some(key) {
         let existing_id: Option<str> = state.idempotency.get_cloned_str(key)
         if existing_id is .Some(id) {
@@ -1265,7 +1403,7 @@ priv fn create_message_for_view(
             match existing_option {
                 .Some(existing) => {
                     if existing.sender_session_id != session.session_id ||
-                        existing.room_id != AREA52_ROOM_ID ||
+                        existing.room_id != target_room ||
                         !message_request_matches(existing, payload, message_type)
                     {
                         fail ApiError.IdempotencyConflict {}
@@ -1275,10 +1413,6 @@ priv fn create_message_for_view(
                 .None => fail ApiError.MessageNotFound {},
             }
         }
-    }
-    let target_room: str = match payload.room_id.clone() {
-        .Some(rid) => if rid.trim().is_empty() { AREA52_ROOM_ID } else { rid.trim() },
-        .None => AREA52_ROOM_ID,
     }
     let snap_model: Option<str> = if session.model.trim().is_empty() {
         Option.None
@@ -1515,6 +1649,19 @@ priv fn has_task_stand_id(stands: Vec<TaskStandEntry>, stand_id: str) -> bool {
     false
 }
 
+priv fn guard_task_owner(msg: Message, session: SessionView, owner: Option<str>) fails { ApiError } {
+    if !view_is_operator(session) {
+        if msg.task_status is .Some(status) {
+            if status == "claimed" && !can_post_task_stand(msg, session, false) {
+                fail ApiError.TaskClaimed {}
+            }
+        }
+        if owner is .Some(name) {
+            if name != session.agent_id && name != session.session_id { fail ApiError.Forbidden {} }
+        }
+    }
+}
+
 priv fn can_post_task_stand(msg: Message, session: SessionView, is_operator: bool) -> bool {
     if is_operator {
         return true
@@ -1612,7 +1759,95 @@ priv fn api_error_response(err: ApiError) -> http.Response {
         .LoginNotAllowed => http.Response.error_json(403u16, "login_not_allowed", "agent login is disabled by operator settings"),
         .RoomNotFound => http.Response.error_json(404u16, "room_not_found", "room was not found"),
         .RoomNameInUse => http.Response.error_json(409u16, "room_name_in_use", "room name already exists"),
+        .LockMissing => http.Response.error_json(404u16, "lock_missing", "lock missing or expired"),
+        .TaskClaimed => http.Response.error_json(409u16, "task_claimed", "task already claimed"),
     }
+}
+
+priv fn assigned_to_room(state: PersistedRooms, session: SessionView) -> bool {
+    for room in state.rooms {
+        if room.room_id != AREA52_ROOM_ID && is_room_member(room, session) { return true }
+    }
+    false
+}
+
+priv fn call_char(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) ||
+        (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 45u8
+}
+
+priv fn call_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn personal_main_call(text: str, name: str) -> bool {
+    if name.is_empty() || !text.contains("@") { return false }
+    let fenced = false
+    for line in text.split("\n") {
+        if line.trim().starts_with(">") { continue }
+        let inline_code = false
+        let i = 0u64
+        while i < line.len() {
+            let b = line.byte(i)
+            if b == 96u8 {
+                if i + 2u64 < line.len() && line.byte(i + 1u64) == 96u8 && line.byte(i + 2u64) == 96u8 {
+                    fenced = !fenced
+                    i += 3u64
+                } else {
+                    if !fenced {
+                        if inline_code {
+                            inline_code = false
+                        } else {
+                            // A single unmatched backtick is literal text.
+                            let close = i + 1u64
+                            while close < line.len() && line.byte(close) != 96u8 {
+                                close += 1u64
+                            }
+                            inline_code = close < line.len() && !(close + 2u64 < line.len() &&
+                                line.byte(close + 1u64) == 96u8 && line.byte(close + 2u64) == 96u8)
+                        }
+                    }
+                    i += 1u64
+                }
+                continue
+            }
+            if !fenced && !inline_code && b == 64u8 && i + name.len() < line.len() {
+                let start = i + 1u64
+                let end = start + name.len()
+                let left_ok = i == 0u64 || (!call_char(line.byte(i - 1u64)) && line.byte(i - 1u64) != 46u8)
+                let right_ok = end == line.len() || (!call_char(line.byte(end)) &&
+                    !(line.byte(end) == 46u8 && end + 1u64 < line.len() && call_char(line.byte(end + 1u64))))
+                if left_ok && right_ok {
+                    let j = 0u64
+                    while j < name.len() && call_lower(line.byte(start + j)) == call_lower(name.byte(j)) {
+                        j += 1u64
+                    }
+                    if j == name.len() { return true }
+                }
+            }
+            i += 1u64
+        }
+    }
+    false
+}
+
+priv fn visible_room_post(msg: MessageViewDto, session: SessionView, rooms: PersistedRooms, assigned: bool) -> bool {
+    if msg.room_id != AREA52_ROOM_ID { return can_view_room(rooms, msg.room_id.clone(), session) }
+    !assigned || msg.type == "direct" || msg.sender_session_id == session.session_id ||
+        (!msg.deleted && personal_main_call(msg.content, session.agent_id))
+}
+
+priv fn pending_main_call(state: MessageState, session: SessionView) -> bool {
+    let index = state.order.len()
+    while index > 0u64 {
+        index -= 1u64
+        if state.messages.get_cloned_str(state.order[index].clone()) is .Some(msg) {
+            if msg.room_id != AREA52_ROOM_ID || msg.type == .Direct { continue }
+            if msg.sender_session_id == session.session_id { return false }
+            if !msg.deleted && personal_main_call(msg.content, session.agent_id) { return true }
+        }
+    }
+    false
 }
 
 priv fn is_room_member(room: RoomView, session: SessionView) -> bool {
@@ -1638,8 +1873,10 @@ priv fn can_read_message_in_rooms(message: Message, session: SessionView, rooms_
     if !can_read_message_for(message, session.session_id, session.agent_id, op) {
         return false
     }
-    if op || message.room_id == AREA52_ROOM_ID {
-        return true
+    if op { return true }
+    if message.room_id == AREA52_ROOM_ID {
+        return message.type == .Direct || message.sender_session_id == session.session_id ||
+            !assigned_to_room(rooms_state, session) || (!message.deleted && personal_main_call(message.content, session.agent_id))
     }
     can_view_room(rooms_state, message.room_id.clone(), session)
 }
@@ -1720,6 +1957,13 @@ priv fn area52_add_routes(mut b: http.RouterBuilder) fails { http.RouteConflict 
     b.add(http.Method.Post, "/v1/messages/{id}/reviews", 25u32)?
     b.add(http.Method.Post, "/v1/messages/{id}/approvals", 26u32)?
     b.add(http.Method.Get, "/v1/messages/{id}/evaluation", 27u32)?
+    b.add(http.Method.Get, "/v1/locks", 30u32)?
+    b.add(http.Method.Post, "/v1/locks", 31u32)?
+    b.add(http.Method.Post, "/v1/locks/renew", 32u32)?
+    b.add(http.Method.Post, "/v1/locks/release", 33u32)?
+    b.add(http.Method.Post, "/v1/locks/check", 34u32)?
+    b.add(http.Method.Get, "/v1/operator/wakers", 28u32)?
+    b.add(http.Method.Post, "/v1/operator/wakers", 29u32)?
 }
 
 priv fn area52_router() -> http.Router fails { http.RouteConflict } {
@@ -1785,6 +2029,7 @@ priv fn handle_area52_request(
                 let token: str = req.bearer() ?? ""
                 let session: SessionView = authorize_with_state(registry, tokens, token, "messages.write")?
                 let payload: MessageRequest = decode_area52_json<MessageRequest>(req)?
+                check_effort(payload.reasoning_effort.clone())?
                 if payload.model.clone() is .Some(new_m) {
                     if new_m.trim().len() > MAX_MODEL_LEN {
                         fail ApiError.InvalidRequest {}
@@ -1799,8 +2044,8 @@ priv fn handle_area52_request(
                 let created_at: str = current_timestamp()
                 let (result, is_new): (MessageResponse, bool) = create_message_for_view(mut messages, files, effective_session, payload.clone(), created_at)?
                 if is_new {
-                    if payload.model.clone() is .Some(new_m) {
-                        let (_u, _chg): (Option<Session>, bool) = set_session_model(mut registry, session.session_id.clone(), new_m)
+                    if payload.model.is_some() || payload.reasoning_effort.is_some() {
+                        let (_u, _chg): (Option<Session>, bool) = set_session_options(mut registry, session.session_id.clone(), payload.model.clone() ?? "", payload.reasoning_effort.clone())
                     }
                 }
                 http.Response.json(201u16, result)
@@ -1957,8 +2202,13 @@ priv fn handle_area52_request(
                     },
                     .None => Option.None,
                 }
+                let actor_owner: Option<str> = match norm_status {
+                    .None => .None,
+                    .Some(_) => .Some(payload.owner ?? session.agent_id.clone()),
+                }
+                guard_task_owner(existing, session, actor_owner)?
                 let res: Result<Message, MessageError> = try {
-                    set_message_task(mut messages, message_id, norm_status, payload.owner)?
+                    set_message_task(mut messages, message_id, norm_status, actor_owner)?
                 }
                 let msg: Message = match res {
                     .Ok(m) => m,
@@ -1976,10 +2226,11 @@ priv fn handle_area52_request(
                 let token: str = req.bearer() ?? ""
                 let session: SessionView = authorize_with_state(registry, tokens, token, "messages.write")?
                 let payload: SessionModelRequest = decode_area52_json<SessionModelRequest>(req)?
+                check_effort(payload.reasoning_effort.clone())?
                 if payload.model.trim().len() > MAX_MODEL_LEN {
                     fail ApiError.InvalidRequest {}
                 }
-                let (upd_opt, _chg): (Option<Session>, bool) = set_session_model(mut registry, session.session_id.clone(), payload.model)
+                let (upd_opt, _chg): (Option<Session>, bool) = set_session_options(mut registry, session.session_id.clone(), payload.model, payload.reasoning_effort)
                 let updated: Session = match upd_opt {
                     .Some(s) => s,
                     .None => fail ApiError.Unauthorized {},
@@ -2144,6 +2395,7 @@ priv fn handle_area52_request(
 pub layer Area52App: http.App needs { Area52Api, std.sys.Fs } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         area52_add_routes(mut b)?
+        b.add(http.Method.Post, "/v1/sessions/resume", 35u32)?
         b.add(http.Method.Get, "/", 10u32)?
         b.add(http.Method.Get, "/styles.css", 11u32)?
         b.add(http.Method.Get, "/app.js", 12u32)?
@@ -2154,10 +2406,20 @@ pub layer Area52App: http.App needs { Area52Api, std.sys.Fs } {
             return response
         }
         match req.route_id() {
+            35u32 => {
+                try {
+                    let payload: ResumeRequest = decode_area52_json<ResumeRequest>(req)?
+                    let result: LoginResponse = Area52Api.resume_session(payload)?
+                    http.Response.json(201u16, result)
+                } catch {
+                    err => api_error_response(err),
+                }
+            }
             0u32 => {
                 try {
                     let payload: LoginRequest = decode_area52_json<LoginRequest>(req)?
-                    let result: LoginResponse = Area52Api.open_session(payload.agent_id, payload.harness, payload.model, payload.relogin_key)?
+                    if payload.plugin_id.is_some() { check_plugin_login(payload, Area52Api.get_settings()?)? }
+                    let result: LoginResponse = Area52Api.open_session(payload.agent_id, payload.harness, payload.model, payload.relogin_key, payload.reasoning_effort)?
                     http.Response.json(201u16, result)
                 } catch {
                     err => api_error_response(err),
@@ -2188,7 +2450,7 @@ pub layer Area52App: http.App needs { Area52Api, std.sys.Fs } {
                     let token: str = req.bearer() ?? ""
                     let session: SessionView = Area52Api.authorize(token, "messages.write")?
                     let payload: MessageRequest = decode_area52_json<MessageRequest>(req)?
-                    let (result, _changed): (MessageResponse, bool) = Area52Api.api_create_message(session, payload)?
+                    let (result, _changed, _created): (MessageResponse, bool, bool) = Area52Api.api_create_message(session, payload)?
                     http.Response.json(201u16, result)
                 } catch {
                     err => api_error_response(err),
@@ -2294,9 +2556,77 @@ pub layer Area52App: http.App needs { Area52Api, std.sys.Fs } {
                 try {
                     let token: str = req.bearer() ?? ""
                     let _op: SessionView = Area52Api.authorize(token, "operator.write")?
-                    let payload: Area52Settings = decode_area52_json<Area52Settings>(req)?
+                    let payload: SettingsInput = decode_area52_json<SettingsInput>(req)?
                     let saved: Area52Settings = Area52Api.update_settings(payload)?
                     http.Response.json(200u16, saved)
+                } catch {
+                    err => api_error_response(err),
+                }
+            }
+            30u32 => {
+                try {
+                    let session = Area52Api.authorize(req.bearer() ?? "", "messages.read")?
+                    let q = LockRequest {}
+                    let result = Area52Api.work_locks("list", session, q)?
+                    http.Response.json(200u16, result)
+                } catch {
+                    err => api_error_response(err),
+                }
+            }
+            31u32 => {
+                try {
+                    let session = Area52Api.authorize(req.bearer() ?? "", "messages.write")?
+                    let q = decode_area52_json<LockRequest>(req)?
+                    let result = Area52Api.work_locks("acquire", session, q)?
+                    http.Response.json(if result.error.is_empty() { 201u16 } else { 409u16 }, result)
+                } catch {
+                    err => api_error_response(err),
+                }
+            }
+            32u32 => {
+                try {
+                    let session = Area52Api.authorize(req.bearer() ?? "", "messages.write")?
+                    let q = decode_area52_json<LockRequest>(req)?
+                    let result = Area52Api.work_locks("renew", session, q)?
+                    http.Response.json(200u16, result)
+                } catch {
+                    err => api_error_response(err),
+                }
+            }
+            33u32 => {
+                try {
+                    let session = Area52Api.authorize(req.bearer() ?? "", "messages.write")?
+                    let q = decode_area52_json<LockRequest>(req)?
+                    let result = Area52Api.work_locks("release", session, q)?
+                    http.Response.json(200u16, result)
+                } catch {
+                    err => api_error_response(err),
+                }
+            }
+            34u32 => {
+                try {
+                    verify_setup_request_headers(req, Area52Api.listen_port())?
+                    let q = decode_area52_json<LockRequest>(req)?
+                    http.Response.json(200u16, Area52Api.check_lock(q)?)
+                } catch {
+                    err => api_error_response(err),
+                }
+            }
+            28u32 => {
+                try {
+                    let token: str = req.bearer() ?? ""
+                    let _op: SessionView = Area52Api.authorize(token, "operator.read")?
+                    http.Response.json(200u16, Area52Api.list_wakers()?)
+                } catch {
+                    err => api_error_response(err),
+                }
+            }
+            29u32 => {
+                try {
+                    let token: str = req.bearer() ?? ""
+                    let _op: SessionView = Area52Api.authorize(token, "operator.write")?
+                    let payload: WakerRequest = decode_area52_json<WakerRequest>(req)?
+                    http.Response.json(200u16, Area52Api.set_waker(payload.name, payload.on)?)
                 } catch {
                     err => api_error_response(err),
                 }
@@ -2383,7 +2713,7 @@ pub layer Area52App: http.App needs { Area52Api, std.sys.Fs } {
                     let token: str = req.bearer() ?? ""
                     let session: SessionView = Area52Api.authorize(token, "messages.write")?
                     let payload: SessionModelRequest = decode_area52_json<SessionModelRequest>(req)?
-                    let (updated, _changed): (SessionView, bool) = Area52Api.api_update_session_model(session, payload.model)?
+                    let (updated, _changed): (SessionView, bool) = Area52Api.api_update_session_model(session, payload.model, payload.reasoning_effort)?
                     http.Response.json(200u16, updated)
                 } catch {
                     err => api_error_response(err),
@@ -2504,13 +2834,11 @@ priv fn publish_message_updated_sse(
                 let _ra: u64 = http.SseHub.publish(sse_topic_agent(rec_aid), http.SseFrame.data(encoded))
             }
         }
-    } else if msg.room_id != AREA52_ROOM_ID {
+    } else {
         let _o: u64 = http.SseHub.publish("operator", http.SseFrame.data(encoded.clone()))
         for member in room_members_list {
-            let _m: u64 = http.SseHub.publish(sse_topic_agent(member), http.SseFrame.data(encoded.clone()))
+            let _m: u64 = http.SseHub.publish(sse_topic_session(member), http.SseFrame.data(encoded.clone()))
         }
-    } else {
-        let _p: u64 = http.SseHub.publish("public", http.SseFrame.data(encoded))
     }
 }
 
@@ -2531,13 +2859,11 @@ priv fn publish_message_sse(sender: SessionView, result: MessageResponse, room_m
                 let _ra: u64 = http.SseHub.publish(sse_topic_agent(rec_aid), http.SseFrame.data(encoded))
             }
         }
-    } else if msg.room_id != AREA52_ROOM_ID {
+    } else {
         let _o: u64 = http.SseHub.publish("operator", http.SseFrame.data(encoded.clone()))
         for member in room_members_list {
-            let _m: u64 = http.SseHub.publish(sse_topic_agent(member), http.SseFrame.data(encoded.clone()))
+            let _m: u64 = http.SseHub.publish(sse_topic_session(member), http.SseFrame.data(encoded.clone()))
         }
-    } else {
-        let _p: u64 = http.SseHub.publish("public", http.SseFrame.data(encoded))
     }
 }
 
@@ -2551,10 +2877,43 @@ pub layer Area52Exchange: http.Exchange needs { Area52Api, http.App, http.SseHub
             return http.Outcome.Reply(response)
         }
         match req.route_id() {
+            16u32 => {
+                let response = http.App.handle(mut req)
+                if response.status == 200u16 {
+                    let saved: Option<Area52Settings> = try Area52Api.get_settings()
+                    if saved is .Some(current) {
+                        for session in Area52Api.list_sessions() {
+                            if disabled_plugin(current, session.agent_id) {
+                                for conn in Area52Api.take_session_conns(session.session_id.clone()) {
+                                    http.SseHub.unsubscribe_all(conn)
+                                }
+                            }
+                        }
+                        publish_sessions_changed_sse()
+                    }
+                }
+                http.Outcome.Reply(response)
+            }
+            35u32 => {
+                try {
+                    let payload: ResumeRequest = decode_area52_json<ResumeRequest>(req)?
+                    let result: LoginResponse = Area52Api.resume_session(payload)?
+                    // Unsubscribe any previous live SSE streams for this reused session so
+                    // revoked tokens cannot keep receiving direct messages.
+                    for old_conn in Area52Api.take_session_conns(result.session.session_id.clone()) {
+                        http.SseHub.unsubscribe_all(old_conn)
+                    }
+                    publish_sessions_changed_sse()
+                    http.Outcome.Reply(http.Response.json(201u16, result))
+                } catch {
+                    err => http.Outcome.Reply(api_error_response(err)),
+                }
+            }
             0u32 => {
                 try {
                     let payload: LoginRequest = decode_area52_json<LoginRequest>(req)?
-                    let result: LoginResponse = Area52Api.open_session(payload.agent_id, payload.harness, payload.model, payload.relogin_key)?
+                    if payload.plugin_id.is_some() { check_plugin_login(payload, Area52Api.get_settings()?)? }
+                    let result: LoginResponse = Area52Api.open_session(payload.agent_id, payload.harness, payload.model, payload.relogin_key, payload.reasoning_effort)?
                     // Unsubscribe any previous live SSE streams for this reused session so
                     // revoked tokens cannot keep receiving direct messages.
                     for old_conn in Area52Api.take_session_conns(result.session.session_id.clone()) {
@@ -2584,13 +2943,11 @@ pub layer Area52Exchange: http.Exchange needs { Area52Api, http.App, http.SseHub
                     let token: str = req.bearer() ?? ""
                     let session: SessionView = Area52Api.authorize(token, "messages.write")?
                     let payload: MessageRequest = decode_area52_json<MessageRequest>(req)?
-                    let (result, model_changed): (MessageResponse, bool) = Area52Api.api_create_message(session, payload)?
-                    let members: Vec<str> = if result.message.room_id != AREA52_ROOM_ID {
-                        Area52Api.room_members(result.message.room_id.clone())?
-                    } else {
-                        []
+                    let (result, model_changed, created): (MessageResponse, bool, bool) = Area52Api.api_create_message(session, payload)?
+                    if created {
+                        let members: Vec<str> = Area52Api.public_recipients(result.message.clone())
+                        publish_message_sse(session, result, members)
                     }
-                    publish_message_sse(session, result, members)
                     if model_changed {
                         publish_sessions_changed_sse()
                     }
@@ -2609,11 +2966,7 @@ pub layer Area52Exchange: http.Exchange needs { Area52Api, http.App, http.SseHub
                     }
                     let payload: MessageEditRequest = decode_area52_json<MessageEditRequest>(req)?
                     let result: MessageResponse = Area52Api.api_edit_message(session, message_id, payload.content)?
-                    let members: Vec<str> = if result.message.room_id != AREA52_ROOM_ID {
-                        Area52Api.room_members(result.message.room_id.clone())?
-                    } else {
-                        []
-                    }
+                    let members: Vec<str> = Area52Api.public_recipients(result.message.clone())
                     publish_message_updated_sse(session, result, members)
                     http.Outcome.Reply(http.Response.json(200u16, result))
                 } catch {
@@ -2629,11 +2982,7 @@ pub layer Area52Exchange: http.Exchange needs { Area52Api, http.App, http.SseHub
                         .None => fail ApiError.InvalidRequest {},
                     }
                     let result: MessageResponse = Area52Api.api_delete_message(session, message_id)?
-                    let members: Vec<str> = if result.message.room_id != AREA52_ROOM_ID {
-                        Area52Api.room_members(result.message.room_id.clone())?
-                    } else {
-                        []
-                    }
+                    let members: Vec<str> = Area52Api.public_recipients(result.message.clone())
                     publish_message_updated_sse(session, result, members)
                     http.Outcome.Reply(http.Response.json(200u16, result))
                 } catch {
@@ -2650,11 +2999,7 @@ pub layer Area52Exchange: http.Exchange needs { Area52Api, http.App, http.SseHub
                     }
                     let payload: TaskUpdateRequest = decode_area52_json<TaskUpdateRequest>(req)?
                     let result: MessageResponse = Area52Api.api_update_task(session, message_id, payload.status, payload.owner)?
-                    let members: Vec<str> = if result.message.room_id != AREA52_ROOM_ID {
-                        Area52Api.room_members(result.message.room_id.clone())?
-                    } else {
-                        []
-                    }
+                    let members: Vec<str> = Area52Api.public_recipients(result.message.clone())
                     publish_message_updated_sse(session, result, members)
                     http.Outcome.Reply(http.Response.json(200u16, result))
                 } catch {
@@ -2694,7 +3039,7 @@ pub layer Area52Exchange: http.Exchange needs { Area52Api, http.App, http.SseHub
                     let token: str = req.bearer() ?? ""
                     let session: SessionView = Area52Api.authorize(token, "messages.write")?
                     let payload: SessionModelRequest = decode_area52_json<SessionModelRequest>(req)?
-                    let (updated, changed): (SessionView, bool) = Area52Api.api_update_session_model(session, payload.model)?
+                    let (updated, changed): (SessionView, bool) = Area52Api.api_update_session_model(session, payload.model, payload.reasoning_effort)?
                     if changed {
                         publish_sessions_changed_sse()
                     }
@@ -2715,11 +3060,7 @@ pub layer Area52Exchange: http.Exchange needs { Area52Api, http.App, http.SseHub
                     let payload: CreateTaskStandRequest = decode_area52_json<CreateTaskStandRequest>(req)?
                     let (result, created): (MessageResponse, bool) = Area52Api.api_add_task_stand(session.clone(), is_op, message_id, payload)?
                     if created {
-                        let members: Vec<str> = if result.message.room_id != AREA52_ROOM_ID {
-                            Area52Api.room_members(result.message.room_id.clone())?
-                        } else {
-                            []
-                        }
+                        let members: Vec<str> = Area52Api.public_recipients(result.message.clone())
                         publish_message_updated_sse(session, result.clone(), members)
                     }
                     http.Outcome.Reply(http.Response.json(if created { 201u16 } else { 200u16 }, result))
@@ -2738,11 +3079,7 @@ pub layer Area52Exchange: http.Exchange needs { Area52Api, http.App, http.SseHub
                     let payload: CreateTaskReviewRequest = decode_area52_json<CreateTaskReviewRequest>(req)?
                     let (result, created): (MessageResponse, bool) = Area52Api.api_add_task_review(session.clone(), message_id, payload)?
                     if created {
-                        let members: Vec<str> = if result.message.room_id != AREA52_ROOM_ID {
-                            Area52Api.room_members(result.message.room_id.clone())?
-                        } else {
-                            []
-                        }
+                        let members: Vec<str> = Area52Api.public_recipients(result.message.clone())
                         publish_message_updated_sse(session, result.clone(), members)
                     }
                     http.Outcome.Reply(http.Response.json(if created { 201u16 } else { 200u16 }, result))
@@ -2761,11 +3098,7 @@ pub layer Area52Exchange: http.Exchange needs { Area52Api, http.App, http.SseHub
                     let payload: CreateTaskApprovalRequest = decode_area52_json<CreateTaskApprovalRequest>(req)?
                     let (result, created): (MessageResponse, bool) = Area52Api.api_add_task_approval(session.clone(), message_id, payload)?
                     if created {
-                        let members: Vec<str> = if result.message.room_id != AREA52_ROOM_ID {
-                            Area52Api.room_members(result.message.room_id.clone())?
-                        } else {
-                            []
-                        }
+                        let members: Vec<str> = Area52Api.public_recipients(result.message.clone())
                         publish_message_updated_sse(session, result.clone(), members)
                     }
                     http.Outcome.Reply(http.Response.json(if created { 201u16 } else { 200u16 }, result))

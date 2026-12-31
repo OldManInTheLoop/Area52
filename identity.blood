@@ -11,10 +11,12 @@ pub struct Session {
     pub username: str,
     pub harness: str,
     pub model: str,
+    pub reasoning_effort: str = "",
     pub avatar: Avatar,
     pub online: bool,
     pub relogin_salt: str = "",
     pub relogin_hash: str = "",
+    pub resume_id: str = "",
     pub key_id: str = "",
     pub last_seen_at: str = "",
 }
@@ -237,6 +239,7 @@ pub fn login_with_relogin(
             online: true,
             relogin_salt: prev.relogin_salt.clone(),
             relogin_hash: prev.relogin_hash.clone(),
+            resume_id: prev.resume_id.clone(),
             key_id: eff_key_id,
             last_seen_at: prev.last_seen_at.clone(),
         }
@@ -271,10 +274,12 @@ pub fn login_with_relogin(
                     username: owner.username.clone(),
                     harness: owner.harness.clone(),
                     model: owner.model.clone(),
+                    reasoning_effort: owner.reasoning_effort.clone(),
                     avatar: owner.avatar.clone(),
                     online: owner.online,
                     relogin_salt: owner.relogin_salt.clone(),
                     relogin_hash: owner.relogin_hash.clone(),
+                    resume_id: owner.resume_id.clone(),
                     key_id: shared_key_id.clone(),
                     last_seen_at: owner.last_seen_at.clone(),
                 }
@@ -300,6 +305,7 @@ pub fn login_with_relogin(
                 online: true,
                 relogin_salt: owner.relogin_salt.clone(),
                 relogin_hash: owner.relogin_hash.clone(),
+                resume_id: owner.resume_id.clone(),
                 key_id: shared_key_id,
             }
             registry.sessions.insert(shared_sess.session_id.clone(), shared_sess.clone())
@@ -347,10 +353,12 @@ pub fn set_session_online(mut registry: Registry, session_id: str, online: bool)
                 username: s.username.clone(),
                 harness: s.harness.clone(),
                 model: s.model.clone(),
+                reasoning_effort: s.reasoning_effort.clone(),
                 avatar: s.avatar.clone(),
                 online,
                 relogin_salt: s.relogin_salt.clone(),
                 relogin_hash: s.relogin_hash.clone(),
+                resume_id: s.resume_id.clone(),
                 key_id: s.key_id.clone(),
                 last_seen_at: s.last_seen_at.clone(),
             }
@@ -372,10 +380,12 @@ pub fn touch_session_last_seen(mut registry: Registry, session_id: str, ts: str)
             username: s.username.clone(),
             harness: s.harness.clone(),
             model: s.model.clone(),
+            reasoning_effort: s.reasoning_effort.clone(),
             avatar: s.avatar.clone(),
             online: s.online,
             relogin_salt: s.relogin_salt.clone(),
             relogin_hash: s.relogin_hash.clone(),
+            resume_id: s.resume_id.clone(),
             key_id: s.key_id.clone(),
             last_seen_at: ts.clone(),
         }
@@ -384,11 +394,20 @@ pub fn touch_session_last_seen(mut registry: Registry, session_id: str, ts: str)
 }
 
 pub fn set_session_model(mut registry: Registry, session_id: str, new_model: str) -> (Option<Session>, bool) {
+    set_session_options(mut registry, session_id, new_model, Option.None)
+}
+
+pub fn set_session_options(mut registry: Registry, session_id: str, new_model: str, effort: Option<str>) -> (Option<Session>, bool) {
     let clean: str = new_model.trim()
     let existing: Option<Session> = registry.sessions.get_cloned_str(session_id.clone())
     match existing {
         .Some(s) => {
-            if clean.is_empty() || s.model == clean {
+            let model = if clean.is_empty() { s.model.clone() } else { clean.clone() }
+            let level = match effort {
+                .Some(value) => value.trim(),
+                .None => if model == s.model { s.reasoning_effort.clone() } else { "" },
+            }
+            if s.model == model && s.reasoning_effort == level {
                 return (Option.Some(s), false)
             }
             let updated = Session {
@@ -396,11 +415,13 @@ pub fn set_session_model(mut registry: Registry, session_id: str, new_model: str
                 agent_id: s.agent_id.clone(),
                 username: s.username.clone(),
                 harness: s.harness.clone(),
-                model: clean,
+                model: model.clone(),
+                reasoning_effort: level.clone(),
                 avatar: s.avatar.clone(),
                 online: s.online,
                 relogin_salt: s.relogin_salt.clone(),
                 relogin_hash: s.relogin_hash.clone(),
+                resume_id: s.resume_id.clone(),
                 key_id: s.key_id.clone(),
                 last_seen_at: s.last_seen_at.clone(),
             }

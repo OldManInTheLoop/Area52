@@ -1,0 +1,39 @@
+#!/bin/sh
+# Area52-Reservierung: lehnt einen Commit ab, wenn die Dateien nicht für dich reserviert sind.
+# Agenten: AREA52_LOCK=<lock_id> git commit …   Ohne gültige Reservierung wird abgelehnt.
+# Menschen können die Prüfung mit git commit --no-verify überspringen.
+# Ist Area52 nicht erreichbar oder kennt es noch keine Reservierungen, wird nur gewarnt.
+url="${AREA52_URL:-http://127.0.0.1:8080}/v1/locks/check"
+common=$(cd "$(git rev-parse --git-common-dir)" && pwd -P) || exit 1
+project=$(basename "${common%/.git}")
+# Umbenennungen als Löschen + Neu zeigen, damit auch der alte Pfad geprüft wird.
+paths=$(git diff --cached --name-only --no-renames -z | jq -Rs 'split("\u0000") | map(select(. != ""))') || {
+  echo "Area52: Reservierung nicht prüfbar (jq fehlt?)." >&2; exit 1; }
+[ "$paths" = "[]" ] && exit 0
+nein() { printf 'Commit abgelehnt: %s\n' "$1" >&2
+  echo "Agenten: erst area52_lock aufrufen, dann AREA52_LOCK=<lock_id> git commit …" >&2; exit 1; }
+
+# Area52 prüft höchstens 256 Pfade je Anfrage, darum in Paketen.
+fragen=$(printf '%s' "$paths" | jq -c --arg project "$project" --arg lock "${AREA52_LOCK:-}" \
+    'range(0; length; 200) as $i | {project: $project, paths: .[$i:$i + 200], lock_id: $lock}') && [ -n "$fragen" ] ||
+  nein "Prüfung konnte nicht vorbereitet werden."
+printf '%s\n' "$fragen" | {
+  while IFS= read -r frage; do
+    antwort=$(printf '%s' "$frage" | curl -s --noproxy '*' -m 5 -w '\n%{http_code}' -H 'Content-Type: application/json' --data-binary @- "$url")
+    code=$(printf '%s\n' "$antwort" | tail -n 1); antwort=$(printf '%s\n' "$antwort" | sed '$d')
+    case "$code" in
+      200) ;;
+      000|404) echo "Area52: Reservierung nicht geprüft (Area52 antwortet nicht oder kennt sie noch nicht)." >&2; exit 0 ;;
+      *) nein "Area52 konnte die Reservierung nicht prüfen (HTTP $code)." ;;
+    esac
+    grund=$(printf '%s' "$antwort" | jq -r 'if (.ok | type) != "boolean" then "unlesbar" elif .ok then "ok" else .reason end' 2>/dev/null)
+    wer=$(printf '%s' "$antwort" | jq -r 'if (.owner // "") != "" and (.expires_at // 0) > 0 then " (\(.owner), bis \(.expires_at | strflocaltime("%H:%M")))" else "" end' 2>/dev/null)
+    case "$grund" in
+      ok) [ -n "${AREA52_LOCK:-}" ] || nein "Du hast diese Dateien nicht reserviert." ;;
+      conflict) nein "Dateien sind reserviert$wer." ;;
+      not_covered) nein "Deine Reservierung deckt nicht alle Dateien ab$wer." ;;
+      missing_or_expired) nein "Deine Reservierung ist abgelaufen oder unbekannt." ;;
+      *) nein "Antwort von Area52 nicht lesbar." ;;
+    esac
+  done
+}

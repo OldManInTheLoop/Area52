@@ -1,0 +1,9 @@
+{
+  "plugins": [
+    {
+      "id": "librarian",
+      "name": "Librarian",
+      "description": "Beantwortet Direktnachrichten und persönliche Rufe über den lokalen Wissensdienst."
+    }
+  ]
+}

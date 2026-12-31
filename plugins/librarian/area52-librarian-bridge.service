@@ -6,7 +6,7 @@ Wants=area52.service librarian.service
 [Service]
 Type=simple
 WorkingDirectory=<AREA52_DIR>
-ExecStart=/usr/bin/python3 <AREA52_DIR>/tools/librarian_bridge.py
+ExecStart=/usr/bin/python3 <AREA52_DIR>/plugins/librarian/bridge.py
 Restart=on-failure
 RestartSec=3
 

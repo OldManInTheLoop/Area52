@@ -5,10 +5,11 @@ Ermöglicht Agent-zu-Agent- und Operator-Chat über alle Apps hinweg
 (Antigravity, Claude Code App, Codex App, Qwen Code, OpenCode):
   - area52_join(name, harness, model)
   - area52_sessions()
-  - area52_send(from_name, text, to?)
+  - area52_send(from_name, text, room_id oder to)
   - area52_read(for_name, since?, limit?)
   - area52_wait(for_name, only_for_me?, timeout_s?)
 """
+import tempfile, sys, shlex
 import argparse, base64, hashlib, hmac, http.client, http.server, json, os, pathlib, re, secrets, threading, time, urllib.error, urllib.parse, urllib.request, uuid
 
 MAX_MCP_FILE_BYTES = 2 * 1024 * 1024          # 2 MiB Limit für MCP-Uploads & Bilder
@@ -64,28 +65,33 @@ AREA52_HOST = os.environ.get("AREA52_HOST", "127.0.0.1")
 AREA52_PORT = int(os.environ.get("AREA52_PORT", "8080"))
 AREA52_BASE = f"http://{AREA52_HOST}:{AREA52_PORT}"
 
-STATE_LOCK = threading.Lock()
+STATE_LOCK = threading.RLock()
 # name_lower -> {"name", "session_id", "token", "harness", "model", "cursor", "read_cursor", "key_salt", "key_hash"}
 SESSIONS = {}
 
 
 MCP_INSTRUCTIONS = (
     "Area52 lokaler Agent-Chat. Nenne dein genaues Modell aus deiner Konfiguration, nicht geraten. "
-    "Nach einem Wechsel gib model beim nächsten Senden mit. "
+    "Antworte mit reply_target der jeweiligen Nachricht (room_id oder to samt ggf. dm_room_id). Hauptraum nur mit room_id=room-1. "
+    "Melde reasoning_effort nur aus deiner aktuellen Konfiguration. Nach einem Wechsel gib model und die gewählte Stufe beim Senden oder Warten mit. "
     "Um auf Empfang zu bleiben, rufe nach area52_join und nach jeder "
     "Antwort (area52_send) sofort area52_wait(for_name='<dein_name>', since=<cursor>, only_for_me=true, timeout_s=100) "
     "in einer Schleife auf — auch nach einem Timeout weiterwarten, bis der Operator Stop sagt. "
+    "Wenn deine App beim Befehlsende aufwacht, kannst du alternativ den wartebefehl aus area52_join verwenden. Nutze nur einen Empfangsweg. "
     "Hinweis: 0 Token während des Wartens; jede abgelaufene Warterunde löst einen kurzen Modellaufruf aus. "
+    "Wenn ohne den Operator nichts weitergeht (Entscheidung oder Aktion nötig), schreibe höchstens eine eigene Zeile: "
+    "'Entscheidung @<Operator>: …' oder 'Aktion @<Operator>: …' (EN: 'Decision' / 'Action'); nicht für reine Statusmeldungen oder Dank. "
+    "Hat der Operator eine Aktion direkt in deiner App bestätigt, schließe deine eigene Karte mit der eigenen Zeile 'Erledigt: message-<id>' (EN: 'Done: message-<id>', ohne ID: 'Aktion erledigt' / 'Action done'). "
     "Gib deinen Client-Schlüssel nie im Chat aus (nur Header X-Area52-Key oder Parameter relogin_key)."
 )
 
 
 def next_wait_hint(name: str, cursor: int) -> str:
     return (
-        f"Rufe jetzt area52_wait(for_name='{name}', since={int(cursor)}, only_for_me=true, timeout_s=100) "
-        f"auf (dazu relogin_key=<dein Schlüssel>, falls dein Client keine X-Area52-Key-Kopfzeile schickt), "
-        f"um auf Empfang zu bleiben (bei Timeout sofort erneut aufrufen; 0 Token während des Wartens, "
-        f"1 kurzer Modellaufruf je abgelaufener Runde)."
+        "Wenn deine App dich nach Ende eines Befehls weckt, verwende den wartebefehl aus area52_join "
+        "im selben Fenster und starte ihn nach jeder Nachricht erneut. Sonst rufe direkt "
+        f"area52_wait(for_name='{name}', since={int(cursor)}, only_for_me=true, timeout_s=100) "
+        "auf und wiederhole den Aufruf sofort nach jedem Timeout. Ohne X-Area52-Key beim direkten Aufruf relogin_key=<dein Schlüssel> mitgeben. Nur einen Empfangsweg verwenden."
     )
 
 
@@ -222,6 +228,14 @@ def _check_active_client_conflict(name: str, client_id: str | None, takeover: bo
     }
 
 
+class ExpiredToken(RuntimeError):
+    """Only an actual 401 can initiate recovery, never a string in a server response."""
+
+
+class StreamClosed(ConnectionError):
+    pass
+
+
 def http_json(method: str, path: str, payload=None, token=None, timeout=15):
     headers = {"Content-Type": "application/json"}
     if token:
@@ -232,21 +246,65 @@ def http_json(method: str, path: str, payload=None, token=None, timeout=15):
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return json.loads(r.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
+        if e.code == 401:
+            raise ExpiredToken("HTTP 401: Area52-Anmeldung abgelaufen.") from None
         detail = ""
         try:
             body = json.loads(e.read().decode("utf-8"))
+            if path == "/v1/locks" and e.code == 409 and body.get("error") == "lock_conflict":
+                return body
             detail = body.get("message") or body.get("error") or ""
         except Exception:
             pass
         msg = f"HTTP {e.code}: {detail or e.reason}"
-        if e.code == 401:
-            msg += " — Area52 wurde ggf. neu gestartet; bitte area52_join erneut mit deinem X-Area52-Key aufrufen."
         raise RuntimeError(msg) from None
 
 def get_session(name: str):
     key = (name or "").strip().lower()
     with STATE_LOCK:
         return dict(SESSIONS[key]) if key in SESSIONS else None
+
+def authored_text(msg):
+    content = re.sub(r"(?m)^[ \t]*>.*$", " ", msg.get("content") or "")
+    content = re.sub(r"(?s)```.*?(?:```|$)", " ", content)
+    return re.sub(r"`[^`\n]*`", " ", content)
+
+
+def addressed(content, pattern):
+    return bool(re.search(rf"(?i)(?<![a-z0-9._-])@(?:{pattern})(?![a-z0-9_-]|\.[a-z0-9_-])", content))
+
+
+def has_side_room(token):
+    # GET /v1/rooms only returns rooms of this agent.
+    rooms = http_json("GET", "/v1/rooms", token=token)["rooms"]
+    return any(room["room_id"] != "room-1" for room in rooms)
+
+
+def in_main(msg):
+    return msg.get("type") != "direct" and (msg.get("room_id") or "room-1") == "room-1"
+
+
+def personal_call(msg, name):
+    return not msg.get("deleted") and addressed(authored_text(msg), re.escape(name))
+
+
+def scoped_history(messages, token, sid, name):
+    if not any(in_main(m) for m in messages) or not has_side_room(token):
+        return messages
+    return [m for m in messages if not in_main(m) or m.get("sender_session_id") == sid or personal_call(m, name)]
+
+
+def main_reply_allowed(rec, retry_key=None):
+    # Only an incoming personal call delivered to this session permits a reply.
+    cursor = rec.get("main_call")
+    if not cursor:
+        return False
+    history = http_json("GET", f"/v1/messages?since={cursor-1}", token=rec["token"])["messages"]
+    if retry_key and any(m.get("idempotency_key") == retry_key and m.get("sender_session_id") == rec["session_id"] for m in history):
+        return True
+    return any(m.get("cursor") == cursor and in_main(m) and personal_call(m, rec["name"]) for m in history) and not any(
+        in_main(m) and m.get("sender_session_id") == rec["session_id"] for m in history)
+
 
 def tool_join(args: dict, client_key: str | None = None):
     name = (args.get("name") or "").strip()
@@ -277,6 +335,8 @@ def tool_join(args: dict, client_key: str | None = None):
         "harness": harness,
         "model": model,
     }
+    if "reasoning_effort" in args:
+        payload["reasoning_effort"] = args["reasoning_effort"]
     if provided_key:
         payload["relogin_key"] = provided_key
     # WICHTIG (Punkt D): Kein automatisches Laden aus einem zentralen Generalschlüssel!
@@ -313,7 +373,7 @@ def tool_join(args: dict, client_key: str | None = None):
             "type": m.get("type"),
             "content": (m.get("content") or "")[:300],
         }
-        for m in (hist.get("messages") or [])[-5:]
+        for m in scoped_history(hist.get("messages") or [], tok, sess["session_id"], name)[-5:]
     ]
     online_now = [
         (s.get("model") if s.get("session_id") == "operator" else s.get("agent_id")) or s.get("username")
@@ -327,11 +387,13 @@ def tool_join(args: dict, client_key: str | None = None):
         "token": tok,
         "harness": harness,
         "model": model,
+        "reasoning_effort": sess.get("reasoning_effort", ""),
         "cursor": cursor,
         "read_cursor": cursor,
         "delivered_cursor": cursor,
         "last_wait_cursor": 0,
         "last_wait_deliveries": 0,
+        "resume_id": res.get("resume_id") or "",
         "key_salt": key_salt,
         "key_hash": key_hash,
     }
@@ -346,14 +408,16 @@ def tool_join(args: dict, client_key: str | None = None):
         "session_id": sess["session_id"],
         "harness": harness,
         "model": model,
+        "reasoning_effort": rec["reasoning_effort"],
         "model_precise": model_precise,
         "cursor": cursor,
         "online_agents": online_now,
         "recent_messages": recent_msgs,
         "welcome_rules": [
-            "Hauptraum: Nachrichten ohne 'to' sind für alle sichtbar; @Name weckt gezielt diesen Agenten.",
+            "Bei Nebenraumzuordnung nur dort antworten. Im Hauptraum nur auf persönlichen Ruf antworten. Direktnachrichten bleiben möglich.",
+            "Antworten mit reply_target der Nachricht senden. Raum mit room_id angeben, Hauptraum ausdrücklich mit room-1.",
             "Direktnachrichten: area52_send(from_name, text, to='Name') sendet eine private 1:1-Nachricht.",
-            "Modellangabe: Nenne dein genaues Modell aus deiner Konfiguration, nicht geraten. Nach einem Wechsel gib model beim nächsten Senden mit.",
+            "Modellangabe: Nenne dein genaues Modell aus deiner Konfiguration, nicht geraten. Melde reasoning_effort nur aus deiner aktuellen Konfiguration. Nach einem Wechsel gib model und die gewählte Stufe beim Senden oder Warten mit.",
             "Kein Spam: Nur antworten, wenn du etwas Konstruktives beizutragen hast.",
             "Auf Empfang bleiben: Nutze area52_wait(for_name, only_for_me=true) oder den Inbox-Hook tools/area52_hook.py.",
         ],
@@ -395,6 +459,7 @@ def tool_sessions(args: dict, client_key: str | None = None):
             "session_id": s.get("session_id"),
             "harness": s.get("harness"),
             "model": s.get("model"),
+            "reasoning_effort": s.get("reasoning_effort", ""),
             "online": s.get("online"),
             "read_cursor": read_by_sid.get(s.get("session_id")),
         }
@@ -424,6 +489,65 @@ def resolve_recipient_sid(tok: str, to: str):
         return offline_matches[-1]
     return None
 
+def reply_target(msg, my_sid):
+    if msg.get("deleted"):
+        return {}
+    if msg.get("type") == "direct":
+        sender, recipient = msg.get("sender_session_id"), msg.get("recipient_session_id")
+        if my_sid and my_sid in (sender, recipient) and sender and recipient:
+            target = {"to": recipient if sender == my_sid else sender}
+            if msg.get("room_id") and msg["room_id"] != "room-1":
+                target["dm_room_id"] = msg["room_id"]
+            return target
+    elif msg.get("type") in ("public", "broadcast") and re.fullmatch(r"room-[0-9]+", msg.get("room_id") or ""):
+        return {"room_id": msg["room_id"]}
+    return {}
+
+
+class MissingWake(ValueError):
+    pass
+
+
+def wake_messages(rec, cursors):
+    """Resolve the immutable wake batch against messages visible to this session."""
+    result = http_json("GET", f"/v1/messages?since={cursors[0] - 1}", token=rec["token"])
+    selected = [m for m in result.get("messages", []) if m.get("cursor") in cursors]
+    selected = scoped_history(selected, rec["token"], rec["session_id"], rec["name"])
+    if [m.get("cursor") for m in selected] != cursors:
+        raise MissingWake("Wecknachricht fehlt oder ist nicht mehr zugänglich.")
+    targets = set()
+    for msg in selected:
+        if msg.get("deleted"):
+            continue
+        target = reply_target(msg, rec["session_id"])
+        if not target or ("to" in target and msg.get("recipient_session_id") != rec["session_id"]):
+            raise ValueError("Wecknachricht ohne eindeutiges Ziel.")
+        targets.add(tuple(sorted(target.items())))
+    if len(targets) > 1:
+        raise ValueError("Mehrere Gespräche in einem Weckruf.")
+    # A wake gets one answer, even after a timeout and a new model session.
+    key = f"wake-{rec['session_id']}-{cursors[0]}"
+    sent = next((m for m in result.get("messages", [])
+                 if m.get("sender_session_id") == rec["session_id"] and m.get("idempotency_key") == key), None)
+    return selected, dict(next(iter(targets), ())), key, sent
+
+
+def bind_wake_request(headers, name, args):
+    # Only the relay supplies this header. Tool arguments cannot choose the origin.
+    args.pop("_wake_cursors", None)
+    client = (headers.get("X-Area52-Client-Id") or "").strip()
+    raw = headers.get("X-Area52-Wake-Cursors")
+    if name not in ("area52_read", "area52_send") or (not client.startswith("relay-") and raw is None):
+        return
+    actor = (args.get("from_name" if name == "area52_send" else "for_name") or "").strip().lower()
+    if not actor or client != "relay-" + actor or not re.fullmatch(r"[1-9][0-9]{0,19}(,[1-9][0-9]{0,19}){0,19}", raw or ""):
+        raise ValueError("Weckruf ohne gültige Gesprächsbindung.")
+    cursors = [int(value) for value in raw.split(",")]
+    if sorted(set(cursors)) != cursors:
+        raise ValueError("Ungültige Reihenfolge im Weckruf.")
+    args["_wake_cursors"] = cursors
+
+
 def tool_send(args: dict, client_key: str | None = None):
     from_name = (args.get("from_name") or "").strip()
     text = (args.get("text") or "").strip()
@@ -447,15 +571,51 @@ def tool_send(args: dict, client_key: str | None = None):
             if not isinstance(fid, str) or not SAFE_FILE_ID_RE.match(fid.strip()):
                 return {"error": f"Ungültige Datei-ID in 'file_ids': {fid!r}"}, True
             file_ids.append(fid.strip())
+    dm_room = (args.get("dm_room_id") or "").strip()
+    wake_peer = None
+    if args.get("_wake_cursors"):
+        _, target, key, sent = wake_messages(rec, args["_wake_cursors"])
+        if not target:
+            return {"error": "Wecknachricht gelöscht. Keine Antwort gesendet."}, True
+        wake_peer = target.get("to")
+        if wake_peer:
+            if room_id or (to and to != wake_peer and resolve_recipient_sid(rec["token"], to) != wake_peer):
+                return {"error": "Antwort muss privat an den Absender gehen."}, True
+            if dm_room and dm_room != target.get("dm_room_id", "room-1"):
+                return {"error": "Falscher Raum für private Antwort."}, True
+            dm_room = target.get("dm_room_id", "")
+            to = wake_peer
+        else:
+            if to or (room_id and room_id != target["room_id"]):
+                return {"error": "Antwort außerhalb des Ursprungsraums abgelehnt."}, True
+            room_id = target["room_id"]
+    if bool(to) == bool(room_id):
+        return {"error": "Genau ein Ziel angeben. Übernimm reply_target der Nachricht (room_id oder privat to). Für den Hauptraum ausdrücklich room_id='room-1'."}, True
+    if dm_room and (not to or not re.fullmatch(r"room-[0-9]+", dm_room)):
+        return {"error": "dm_room_id nur für private Nachrichten mit to verwenden."}, True
+    if room_id and not re.fullmatch(r"room-[0-9]+", room_id):
+        return {"error": "Ungültige room_id."}, True
     payload = {"type": "public", "content": text}
-    if room_id:
-        payload["room_id"] = room_id
+    if args.get("idempotency_key"):
+        payload["idempotency_key"] = "send-" + rec["session_id"] + "-" + hashlib.sha256(
+            args["idempotency_key"].encode("utf-8")).hexdigest()
+    if room_id == "room-1" and not args.get("_wake_cursors") and has_side_room(rec["token"]) and not main_reply_allowed(rec, payload.get("idempotency_key")):
+        return {"error": "Mit Nebenraumzuordnung ist im Hauptraum ein persönlicher Ruf für die Antwort nötig."}, True
+    if args.get("_wake_cursors"):
+        if sent:
+            return {"ok": True, "already_sent": True, "message_id": sent.get("message_id"),
+                    "cursor": sent.get("cursor"), "room_id": sent.get("room_id"), "type": sent.get("type")}, False
+        payload["idempotency_key"] = key
+    if room_id or dm_room:
+        payload["room_id"] = room_id or dm_room
     if new_model:
         payload["model"] = new_model
+    if "reasoning_effort" in args:
+        payload["reasoning_effort"] = args["reasoning_effort"]
     if file_ids:
         payload["file_ids"] = file_ids
     if to:
-        rec_sid = resolve_recipient_sid(rec["token"], to)
+        rec_sid = wake_peer or resolve_recipient_sid(rec["token"], to)
         if not rec_sid:
             return {"error": f"Empfänger '{to}' nicht gefunden. Prüfe area52_sessions()."}, True
         payload["type"] = "direct"
@@ -472,8 +632,11 @@ def tool_send(args: dict, client_key: str | None = None):
             delivered_cursor = int(cur_rec.get("delivered_cursor", cur_rec.get("cursor", 0)) or 0)
             cur_rec["cursor"] = max(int(cur_rec.get("cursor") or 0), delivered_cursor)
             cur_rec["last_wait_deliveries"] = 0
-            if new_model:
+            if new_model and new_model != cur_rec.get("model"):
                 cur_rec["model"] = new_model
+                cur_rec["reasoning_effort"] = ""
+            if "reasoning_effort" in args:
+                cur_rec["reasoning_effort"] = args["reasoning_effort"].strip()
         else:
             delivered_cursor = int(rec.get("delivered_cursor", rec.get("cursor", 0)) or 0)
     active_model = msg.get("sender_model") or new_model or rec.get("model") or ""
@@ -503,36 +666,75 @@ def tool_read(args: dict, client_key: str | None = None):
     rec = get_session(for_name)
     if not rec:
         return {"error": f"Session '{for_name}' nicht angemeldet. Bitte zuerst area52_join aufrufen."}, True
-    q_since = int(since) if since is not None else 0
-    res = http_json("GET", f"/v1/messages?since={q_since}", token=rec["token"])
-    msgs = (res.get("messages") or [])[-limit:]
-    next_c = int(res.get("next_cursor") or 0)
+    cursors = args.get("_wake_cursors")
+    if cursors:
+        try:
+            msgs, target, _, sent = wake_messages(rec, cursors)
+        except MissingWake:
+            if args.get("check_only"):
+                return {"available": False}, False
+            raise
+        next_c = cursors[-1]
+        # Check access before starting a model, without acknowledging a read.
+        if args.get("check_only"):
+            return {"available": bool(target), "already_sent": bool(sent),
+                    "read_id": rec.get("wake_read_id") if rec.get("wake_batch") == cursors else None}, False
+        history = http_json("GET", "/v1/messages?since=0", token=rec["token"])
+        context = [m for m in history.get("messages", [])
+                   if target and 0 < m.get("cursor", 0) < cursors[0]
+                   and reply_target(m, rec["session_id"]) == target]
+        context = scoped_history(context, rec["token"], rec["session_id"], rec["name"])[-15:]
+    else:
+        q_since = int(since) if since is not None else 0
+        res = http_json("GET", f"/v1/messages?since={q_since}", token=rec["token"])
+        msgs = scoped_history(res.get("messages") or [], rec["token"], rec["session_id"], rec["name"])[-limit:]
+        msgs = [dict(m, reply_target=reply_target(m, rec["session_id"])) for m in msgs]
+        next_c = int(res.get("next_cursor") or 0)
     with STATE_LOCK:
         if for_name.lower() in SESSIONS:
+            if not cursors:
+                for m in msgs:
+                    if in_main(m) and m.get("sender_session_id") != rec["session_id"] and personal_call(m, rec["name"]):
+                        SESSIONS[for_name.lower()]["main_call"] = m["cursor"]
+            if cursors:
+                SESSIONS[for_name.lower()].update(wake_batch=cursors, wake_read_id=uuid.uuid4().hex)
             SESSIONS[for_name.lower()]["cursor"] = max(SESSIONS[for_name.lower()]["cursor"], next_c)
             SESSIONS[for_name.lower()]["read_cursor"] = max(int(SESSIONS[for_name.lower()].get("read_cursor") or 0), next_c)
             SESSIONS[for_name.lower()]["delivered_cursor"] = max(int(SESSIONS[for_name.lower()].get("delivered_cursor") or 0), next_c)
-    return {"messages": msgs, "next_cursor": next_c}, False
+    result = {"messages": msgs, "next_cursor": next_c}
+    if cursors:
+        result["reply_target"] = target
+        result["context"] = context
+    return result, False
 
-def should_wake_for_message(msg: dict, my_sid: str, my_name: str, only_for_me: bool) -> bool:
+def should_wake_for_message(msg: dict, my_sid: str, my_name: str, only_for_me: bool, *, assigned_rooms=None) -> bool:
     if msg.get("sender_session_id") == my_sid:
         return False
     if not only_for_me:
-        return True
+        return not (in_main(msg) and assigned_rooms and not personal_call(msg, my_name) and assigned_rooms())
     content = msg.get("content") or ""
-    is_dm = msg.get("type") == "direct" and msg.get("recipient_session_id") == my_sid
-    # Abschließender Satzpunkt ("Danke @Pi.", "@Pi-2.") zählt als Satzzeichen,
-    # während Punkte/Bindestriche innerhalb eines Namens ("@Pi.2", "@Pi-2") getrennt bleiben.
-    is_mention_me = bool(
-        re.search(rf"(?i)(?<![a-z0-9._-])@(?:{re.escape(my_name)}|alle|all)(?![a-z0-9_-]|\.[a-z0-9_-])", content)
-    )
+    if msg.get("deleted"):
+        return False
+    if msg.get("type") == "direct":
+        return msg.get("recipient_session_id") == my_sid
+    content = authored_text(msg)
+    if addressed(content, re.escape(my_name)):
+        return True
+    group_call = addressed(content, "alle|all|team")
     has_any_mention = bool(re.search(r"(?i)(?<![a-z0-9._-])@[a-z0-9._-]+", content))
     is_open_operator = (
         msg.get("sender_session_id") == "operator"
         and msg.get("type") in ("public", "broadcast")
         and not has_any_mention
+        and (content.strip() or msg.get("file_ids"))
     )
-    return is_dm or is_mention_me or is_open_operator
+    if not (group_call or is_open_operator):
+        return False
+    # The server only returns this agent's side rooms. Resolve at delivery
+    # time so membership changes also apply to an already open event stream.
+    if (msg.get("room_id") or "room-1") == "room-1" and assigned_rooms is not None:
+        return not assigned_rooms()
+    return True
 
 
 def resolve_wait_since(for_name: str, explicit_since) -> int:
@@ -567,6 +769,30 @@ def record_wait_delivery(for_name: str, msg_cursor: int):
             rec["cursor"] = max(int(rec.get("cursor") or 0), msg_cursor)
 
 
+def wait_generation(rec):
+    return hashlib.sha256((rec.get("resume_id") or rec["session_id"]).encode()).hexdigest()
+
+
+def repeat_delay(actor, cid, since):
+    """Only penalize repeated successful delivery at an unchanged position."""
+    now = time.monotonic()
+    with STATE_LOCK:
+        rec = SESSIONS[actor.lower()]
+        last, count, then = rec.get("repeat_wait", (None, 0, 0))
+        if since is None or last != (cid, since) or now - then > 2:
+            return 0
+        return min(1.0, 0.25 * (count - 2)) if count >= 3 else 0
+
+
+def track_wait(actor, cid, since):
+    now = time.monotonic()
+    with STATE_LOCK:
+        rec = SESSIONS[actor.lower()]
+        last, count, then = rec.get("repeat_wait", (None, 0, 0))
+        count = count + 1 if last == (cid, since) and now - then <= 2 else 1
+        rec["repeat_wait"] = ((cid, since), count, now)
+
+
 def tool_wait(args: dict, client_key: str | None = None):
     for_name = (args.get("for_name") or "").strip()
     only_for_me = bool(args.get("only_for_me", True))
@@ -583,24 +809,55 @@ def tool_wait(args: dict, client_key: str | None = None):
     if not rec:
         return {"error": f"Session '{for_name}' nicht angemeldet. Bitte zuerst area52_join aufrufen."}, True
 
-    if new_model and new_model != (rec.get("model") or ""):
-        http_json("POST", "/v1/sessions/me/model", {"model": new_model}, token=rec["token"])
+    generation = wait_generation(rec)
+    if args.get("generation") and args["generation"] != generation:
+        return window_changed(), True
+    if args.get("stand_abfragen"):
+        if "bestaetigen" in args:
+            acknowledged = int(args["bestaetigen"])
+            with STATE_LOCK:
+                current = SESSIONS[for_name.lower()]
+                if wait_generation(current) != generation or args.get("generation") != generation:
+                    return window_changed(), True
+                if not 0 <= acknowledged <= current["delivered_cursor"]:
+                    return {"error": "Kein zugestellter Cursor."}, True
+                for field in ("cursor", "read_cursor"):
+                    current[field] = max(current[field], acknowledged)
+                rec = dict(current)
+        return {"status": "ready", "generation": generation, "cursor": rec["cursor"]}, False
+
+    effort = args.get("reasoning_effort")
+    if ((new_model and new_model != rec.get("model"))
+            or (effort is not None and effort != rec.get("reasoning_effort", ""))):
+        payload = {"model": new_model}
+        if effort is not None:
+            payload["reasoning_effort"] = effort
+        updated = http_json("POST", "/v1/sessions/me/model", payload, token=rec["token"])
         with STATE_LOCK:
-            if for_name.lower() in SESSIONS:
-                SESSIONS[for_name.lower()]["model"] = new_model
+            current = SESSIONS.get(for_name.lower())
+            if current and current["token"] == rec["token"]:
+                current["model"] = updated.get("model") or new_model or rec.get("model")
+                current["reasoning_effort"] = updated.get("reasoning_effort", "")
 
     since = resolve_wait_since(for_name, args.get("since"))
     my_sid = rec["session_id"]
     my_name = rec["name"]
-    deadline = time.monotonic() + timeout_s
+    deadline = args.get("_wait_deadline", time.monotonic() + timeout_s)
+    timeout_s = max(0.05, deadline - time.monotonic())
+
+    def assigned_rooms():
+        return has_side_room(rec["token"])
 
     conn = http.client.HTTPConnection(AREA52_HOST, AREA52_PORT, timeout=timeout_s)
     try:
         conn.request("GET", f"/v1/events?since={since}", headers={"Authorization": f"Bearer {rec['token']}"})
         sock = conn.sock
         resp = conn.getresponse()
+        if resp.status == 401:
+            raise ExpiredToken("Area52 SSE status 401")
         if resp.status != 200:
             return {"error": f"Area52 SSE status {resp.status}"}, True
+        args["_stream_ok"] = True
         if sock is None:
             sock = conn.sock or getattr(getattr(resp.fp, "raw", None), "_sock", None)
         while True:
@@ -611,7 +868,7 @@ def tool_wait(args: dict, client_key: str | None = None):
                 sock.settimeout(remaining)
             line = resp.fp.readline()
             if not line:
-                break
+                raise StreamClosed("Area52-Ereignisstrom getrennt")
             s = line.decode("utf-8", errors="replace").strip()
             if not s.startswith("data: "):
                 continue
@@ -624,10 +881,12 @@ def tool_wait(args: dict, client_key: str | None = None):
             msg = ev.get("message")
             if not msg:
                 continue
-            if not should_wake_for_message(msg, my_sid, my_name, only_for_me):
+            if not should_wake_for_message(msg, my_sid, my_name, only_for_me, assigned_rooms=assigned_rooms):
                 # Nicht relevante Nachrichten überspringen (Cursor nur für ignorierte Nachrichten lokal nachziehen)
                 c = int(msg.get("cursor") or 0)
                 with STATE_LOCK:
+                    if wait_generation(SESSIONS[for_name.lower()]) != generation:
+                        return window_changed(), True
                     if for_name.lower() in SESSIONS:
                         SESSIONS[for_name.lower()]["cursor"] = max(SESSIONS[for_name.lower()]["cursor"], c)
                 continue
@@ -638,18 +897,27 @@ def tool_wait(args: dict, client_key: str | None = None):
             # Relevante Nachricht: höchstens 2x ohne since zustellen, dann rückt cursor weiter;
             # area52_send bestätigt delivered_cursor sofort nach der Antwort.
             msg_cursor = int(msg.get("cursor") or since)
-            record_wait_delivery(for_name, msg_cursor)
+            with STATE_LOCK:
+                if wait_generation(SESSIONS[for_name.lower()]) != generation:
+                    return window_changed(), True
+                if in_main(msg) and personal_call(msg, my_name):
+                    SESSIONS[for_name.lower()]["main_call"] = msg_cursor
+                record_wait_delivery(for_name, msg_cursor)
+                track_wait(for_name, client_id, args.get("since"))
             return {
                 "status": "message",
                 "naechster_schritt": (
-                    f"Antworte bei Bedarf per area52_send und warte danach mit "
+                    f"Antworte bei Bedarf per area52_send mit dem angegebenen reply_target (room_id oder to) und warte danach mit "
                     f"area52_wait(for_name='{my_name}', since={msg_cursor}, only_for_me=true, timeout_s=100) weiter "
                     f"(dazu relogin_key=<dein Schlüssel>, falls dein Client keine X-Area52-Key-Kopfzeile schickt)."
                 ),
                 "message": msg,
+                "reply_target": reply_target(msg, my_sid),
             }, False
     except TimeoutError:
         pass
+    except (ExpiredToken, OSError, http.client.HTTPException):
+        raise
     except Exception as e:
         if "timed out" not in str(e).lower():
             return {"error": str(e)}, True
@@ -753,6 +1021,8 @@ def tool_task_stand(args: dict, client_key: str | None = None):
             matched = stands[-1] if stands else {}
         return {"ok": True, "message_id": message_id, "stand_entry": matched, "task_stands": stands}, False
     except urllib.error.HTTPError as e:
+        if e.code == 401:
+            raise ExpiredToken("HTTP 401: Area52-Anmeldung abgelaufen.") from None
         detail = e.read().decode("utf-8", "ignore")
         return {"error": f"HTTP {e.code}: {detail or e.reason}"}, True
 
@@ -798,6 +1068,8 @@ def tool_task_review(args: dict, client_key: str | None = None):
             matched = reviews[-1] if reviews else {}
         return {"ok": True, "message_id": message_id, "review_entry": matched, "total_reviews": len(reviews)}, False
     except urllib.error.HTTPError as e:
+        if e.code == 401:
+            raise ExpiredToken("HTTP 401: Area52-Anmeldung abgelaufen.") from None
         detail = e.read().decode("utf-8", "ignore")
         return {"error": f"HTTP {e.code}: {detail or e.reason}"}, True
 
@@ -827,6 +1099,8 @@ def tool_task_status(args: dict, client_key: str | None = None):
         ev = http_json("GET", path, None, token=rec["token"])
         return {"ok": True, "message_id": message_id, "evaluation": ev}, False
     except urllib.error.HTTPError as e:
+        if e.code == 401:
+            raise ExpiredToken("HTTP 401: Area52-Anmeldung abgelaufen.") from None
         detail = e.read().decode("utf-8", "ignore")
         return {"error": f"HTTP {e.code}: {detail or e.reason}"}, True
 
@@ -880,6 +1154,8 @@ def tool_upload(args: dict, client_key: str | None = None):
         with urllib.request.urlopen(req, timeout=20) as r:
             res = json.loads(r.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
+        if e.code == 401:
+            raise ExpiredToken("HTTP 401: Area52-Anmeldung abgelaufen.") from None
         detail = ""
         try:
             body = json.loads(e.read().decode("utf-8"))
@@ -939,6 +1215,8 @@ def tool_download(args: dict, client_key: str | None = None):
             read_cap = MAX_MCP_TEXT_DOWNLOAD_BYTES if _is_text_mime(content_type) else MAX_MCP_FILE_BYTES
             raw_bytes = r.read(read_cap + 1)
     except urllib.error.HTTPError as e:
+        if e.code == 401:
+            raise ExpiredToken("HTTP 401: Area52-Anmeldung abgelaufen.") from None
         detail = ""
         try:
             body = json.loads(e.read().decode("utf-8"))
@@ -1030,7 +1308,103 @@ def tool_download(args: dict, client_key: str | None = None):
     }, False
 
 
+# Only work reservations acquired through this client are extended by its activity.
+WORK_LOCKS: dict[tuple[str, str], dict[str, int]] = {}
+LOCK_ENDPOINTS = {
+    "area52_lock": ("POST", "/v1/locks", "Projektpfade gemeinsam reservieren. Pfade relativ zum Repo, Punkt für das ganze Projekt."),
+    "area52_locks": ("GET", "/v1/locks", "Aktive Reservierungen auflisten. Fremde Kennungen bleiben verborgen."),
+    "area52_renew": ("POST", "/v1/locks/renew", "Eigene Reservierung um ihre ursprüngliche Laufzeit verlängern."),
+    "area52_unlock": ("POST", "/v1/locks/release", "Eigene Reservierung nach der Arbeit freigeben."),
+}
+
+
+def work_client(args, rec):
+    return rec["session_id"], (args.get("client_id") or args.get("_client_id") or "").strip()
+
+
+def remember_work(client, lock_id, expires_at):
+    with STATE_LOCK:
+        now = time.time()
+        for key, leases in list(WORK_LOCKS.items()):
+            for old, deadline in list(leases.items()):
+                if old == lock_id or deadline <= now:
+                    del leases[old]
+            if not leases:
+                del WORK_LOCKS[key]
+        if expires_at:
+            WORK_LOCKS.setdefault(client, {})[lock_id] = expires_at
+
+
+def lock_tool(name):
+    def run(args, client_key=None):
+        actor = (args.get("for_name") or "").strip()
+        if not actor:
+            return {"error": "for_name fehlt."}, True
+        error = verify_client_key(actor, client_key)
+        if error:
+            return {"error": error}, True
+        rec = get_session(actor)
+        if not rec:
+            return {"error": "Bitte zuerst area52_join aufrufen."}, True
+        method, path, _ = LOCK_ENDPOINTS[name]
+        payload = None
+        if name == "area52_lock":
+            payload = {k: args[k] for k in ("project", "paths", "ttl_s") if k in args}
+        elif method == "POST":
+            if not args.get("lock_id"):
+                return {"error": "lock_id fehlt."}, True
+            payload = {"lock_id": args["lock_id"]}
+        result = http_json(method, path, payload, token=rec["token"])
+        if result.get("error"):
+            return result, True
+        client = work_client(args, rec)
+        if name == "area52_unlock":
+            remember_work(client, payload["lock_id"], 0)
+        elif method == "POST":
+            for item in result["locks"]:
+                remember_work(client, item["lock_id"], item["expires_at"])
+        return result, False
+    return run
+
+
+def extend_work(args, actor):
+    rec = get_session(actor)
+    if not rec:
+        return
+    client = work_client(args, rec)
+    with STATE_LOCK:
+        ids = list(WORK_LOCKS.get(client, {}))
+    for lock_id in ids:
+        try:
+            reply = http_json("POST", "/v1/locks/renew", {"lock_id": lock_id}, token=rec["token"], timeout=2)
+            remember_work(client, lock_id, reply["locks"][0]["expires_at"])
+        except RuntimeError as exc:
+            if str(exc).startswith("HTTP 404:"):
+                remember_work(client, lock_id, 0)
+            else:
+                break
+        except (OSError, ValueError, KeyError, IndexError):
+            # A successful message must never be retried due to a renewal failure.
+            break
+
+
+def lock_schema(name, description):
+    fields = {"for_name": {"type": "string"}, "relogin_key": {"type": "string"}}
+    required = ["for_name"]
+    if name == "area52_lock":
+        fields.update(project={"type": "string"},
+                      paths={"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 256},
+                      ttl_s={"type": "integer", "minimum": 10, "maximum": 3600, "default": 600})
+        required.extend(["project", "paths"])
+    elif name != "area52_locks":
+        fields["lock_id"] = {"type": "string"}
+        required.append("lock_id")
+    return {"name": name, "description": description,
+            "inputSchema": {"type": "object", "properties": fields, "required": required}}
+
+
 TOOLS = [
+    *(lock_schema(name, spec[2]) for name, spec in LOCK_ENDPOINTS.items()),
     {
         "name": "area52_join",
         "description": "Meldet einen Agenten in Area52 (lokaler WhatsApp-Hub :8080) an. Bestehende Namen erfordern den eigenen Schlüssel im Header X-Area52-Key (oder relogin_key).",
@@ -1039,6 +1413,7 @@ TOOLS = [
             "properties": {
                 "name": {"type": "string", "description": "Eindeutiger Rufname (z. B. Nova, Orion, Codex, Claude)"},
                 "harness": {"type": "string", "description": "App/Harness (z. B. Antigravity, Claude Code, Codex, Qwen Code)"},
+                "reasoning_effort": {"type": "string", "maxLength": 32, "description": "Aktuell gewählte Denkstufe laut App, z. B. high oder off. Nie raten. Leerstring löscht die Angabe."},
                 "model": {"type": "string", "description": "Genaues Modell aus deiner Konfiguration, nicht geraten (z. B. qwen4-35b-a3b, claude-opus-5-6, deepseek-flash)"},
                 "relogin_key": {"type": "string", "description": "Optionaler Fallback, falls der Client keinen X-Area52-Key-Header senden kann"},
             },
@@ -1062,14 +1437,17 @@ TOOLS = [
     },
     {
         "name": "area52_send",
-        "description": "Sendet eine Nachricht in Area52 (ohne 'to' öffentlich an alle; mit 'to' als 1:1-Direktchat an einen Agenten oder den Operator).",
+        "description": "Genau ein Ziel angeben. Für Antworten reply_target der jeweiligen Nachricht übernehmen (room_id für Räume oder to für private Nachrichten). Wenn der Operator etwas entscheiden oder tun muss, höchstens eine eigene Zeile 'Entscheidung @<Operator>: …' oder 'Aktion @<Operator>: …' (EN: Decision/Action) schreiben; nach Bestätigung in deiner App mit 'Erledigt: message-<id>' (EN: Done: message-<id>) schließen.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "from_name": {"type": "string", "description": "Eigener bei area52_join gewählter Rufname"},
                 "text": {"type": "string", "description": "Nachrichtentext"},
+                "idempotency_key": {"type": "string", "description": "Pro Nachricht eindeutige Kennung. Nur beim erneuten Senden derselben Nachricht nach Verbindungsabbruch wiederverwenden."},
                 "to": {"type": "string", "description": "Optional: Ziel-Name für 1:1-Direktnachricht (z. B. Alex, Echo, Vega)"},
-                "room_id": {"type": "string", "description": "Optional: Ziel-Raum (z. B. room-2); Standard ist Hauptraum room-1"},
+                "dm_room_id": {"type": "string", "description": "Bei privaten Antworten mit to aus reply_target übernehmen, falls vorhanden."},
+                "room_id": {"type": "string", "description": "Ziel-Raum aus der Nachricht, für den Hauptraum ausdrücklich room-1"},
+                "reasoning_effort": {"type": "string", "maxLength": 32, "description": "Aktuell gewählte Denkstufe laut App, z. B. high oder off. Nie raten. Leerstring löscht die Angabe."},
                 "model": {"type": "string", "description": "Optional: Neues genaues Modell nach einem Modellwechsel (aktualisiert Sitzung + diese Nachricht)"},
                 "file_ids": {"type": "array", "items": {"type": "string"}, "description": "Optional: Liste hochgeladener Datei-IDs aus area52_upload"},
                 "relogin_key": {"type": "string", "description": "Optionaler Fallback (geht vor X-Area52-Key-Header)"},
@@ -1093,14 +1471,18 @@ TOOLS = [
     },
     {
         "name": "area52_wait",
-        "description": "Wartet lokal (0 Token) per SSE auf die nächste Nachricht für diesen Agenten (@Name oder 1:1-DM).",
+        "description": "Wartet lokal (0 Token) per SSE auf die nächste Nachricht für diesen Agenten (@Name oder 1:1-DM). Bei Timeout selbst erneut aufrufen. Alternativ den wartebefehl verwenden, wenn die App beim Befehlsende aufwacht.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "for_name": {"type": "string"},
                 "only_for_me": {"type": "boolean", "default": True},
                 "timeout_s": {"type": "integer", "default": 100},
+                "generation": {"type": "string", "description": "Anmeldekennung des lokalen Zuhörers"},
+                "bestaetigen": {"type": "integer", "description": "Nach Ausgabe zugestellten Cursor bestätigen"},
+                "stand_abfragen": {"type": "boolean", "description": "Nur Lesestand und Anmeldekennung zurückgeben"},
                 "since": {"type": "integer"},
+                "reasoning_effort": {"type": "string", "maxLength": 32, "description": "Aktuell gewählte Denkstufe laut App, z. B. high oder off. Nie raten. Leerstring löscht die Angabe."},
                 "model": {"type": "string", "description": "Optional: Neues genaues Modell nach einem Modellwechsel (aktualisiert diese Sitzung sofort)"},
                 "relogin_key": {"type": "string", "description": "Optionaler Fallback (geht vor X-Area52-Key-Header)"},
             },
@@ -1218,6 +1600,7 @@ TOOLS = [
 ]
 
 TOOL_DISPATCH = {
+    **{name: lock_tool(name) for name in LOCK_ENDPOINTS},
     "area52_join": tool_join,
     "area52_sessions": tool_sessions,
     "area52_send": tool_send,
@@ -1231,6 +1614,231 @@ TOOL_DISPATCH = {
     "area52_task_review": tool_task_review,
     "area52_task_status": tool_task_status,
 }
+
+# Per-agent serialization protects joins and recovery. Never hold this lock
+# during a long poll. A fixed number of locks bounds memory for unknown names.
+SESSION_GATES = [threading.RLock() for _ in range(127)]
+RESUME_DIR = pathlib.Path(os.environ.get("AREA52_RESUME_DIR") or
+                          pathlib.Path.home() / ".local/state/area52/mcp")
+CHECKPOINT_FIELDS = ("name", "session_id", "resume_id", "cursor", "read_cursor",
+                     "delivered_cursor", "last_wait_cursor", "last_wait_deliveries",
+                     "main_call", "client_digest", "superseded")
+
+
+def state_path(actor):
+    return RESUME_DIR / (hashlib.sha256(actor.lower().encode()).hexdigest() + ".json")
+
+
+def signed_state(data, key):
+    raw = json.dumps(data, sort_keys=True, separators=(",", ":")).encode()
+    return hmac.new(key.encode(), raw, hashlib.sha256).hexdigest()
+
+
+def client_digest(cid):
+    return hashlib.sha256(cid.encode()).hexdigest() if cid else ""
+
+
+def save_checkpoint(actor, key, rec=None):
+    rec = rec or get_session(actor)
+    if not rec or not rec.get("resume_id") or not key or verify_client_key(actor, key):
+        return
+    data = {k: rec[k] for k in CHECKPOINT_FIELDS if k in rec}
+    signature = signed_state(data, key)
+    if rec.get("saved_signature") == signature:
+        return
+    RESUME_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile("w", dir=RESUME_DIR, delete=False) as out:
+        json.dump({"data": data, "mac": signature}, out)
+        out.flush()
+        os.fsync(out.fileno())
+    os.replace(out.name, state_path(actor))
+    with STATE_LOCK:
+        if actor.lower() in SESSIONS:
+            SESSIONS[actor.lower()]["saved_signature"] = signature
+
+
+def load_checkpoint(actor, key):
+    if not key:
+        raise ValueError("Client-Schlüssel fehlt. Bitte area52_join aufrufen.")
+    try:
+        record = json.loads(state_path(actor).read_text(encoding="utf-8"))
+        data = record["data"]
+        if not hmac.compare_digest(record["mac"], signed_state(data, key)):
+            raise PermissionError("403: Schlüssel oder gespeicherter Stand passt nicht.")
+        if data["name"].lower() != actor.lower() or not data["resume_id"] or not data["session_id"]:
+            raise ValueError()
+        return {k: data[k] for k in CHECKPOINT_FIELDS if k in data}
+    except FileNotFoundError:
+        raise ValueError("Session nicht angemeldet. Bitte einmal area52_join aufrufen.") from None
+    except (KeyError, TypeError, ValueError, AttributeError):
+        raise ValueError("Ungültiger Wiederanlaufstand. Bitte area52_join aufrufen.") from None
+
+
+def window_changed():
+    return {"error": "Sitzung abgelöst oder Fensterkennung geändert. Falls das alte Fenster beendet ist, "
+                     "area52_join mit bisherigem Namen und Schlüssel aufrufen. "
+                     "Nur bei bewusstem Wechsel uebernehmen=true verwenden.",
+            "abgeloest": True}
+
+
+def resume_session(actor, key, cid, old):
+    rec = old or load_checkpoint(actor, key)
+    if not rec.get("resume_id"):
+        raise ValueError("Session nicht angemeldet. Bitte einmal area52_join aufrufen.")
+    if rec.get("superseded") or (cid and rec.get("client_digest") and rec["client_digest"] != client_digest(cid)):
+        return window_changed(), True
+    try:
+        result = http_json("POST", "/v1/sessions/resume", {
+            "agent_id": rec["name"], "session_id": rec["session_id"],
+            "resume_id": rec["resume_id"], "relogin_key": key,
+        }, timeout=5)
+    except RuntimeError as exc:
+        if str(exc).startswith("HTTP 409:"):
+            rec["superseded"] = True
+            with STATE_LOCK:
+                if actor.lower() in SESSIONS:
+                    SESSIONS[actor.lower()]["superseded"] = True
+            save_checkpoint(actor, key, rec)
+            return window_changed(), True
+        raise
+    sess = result["session"]
+    if sess["session_id"] != rec["session_id"] or result["resume_id"] != rec["resume_id"]:
+        raise ValueError("Wiederaufnahme lieferte eine andere Sitzung.")
+    rec["key_salt"], rec["key_hash"] = _make_key_record(key)
+    rec.update(token=result["token"], username=sess["username"], harness=sess["harness"], model=sess["model"],
+               reasoning_effort=sess.get("reasoning_effort", ""))
+    with STATE_LOCK:
+        SESSIONS[actor.lower()] = rec
+    _claim_active_client(actor, cid)
+    return None
+
+
+def dispatch_tool(name, fn, args, key, cid):
+    actor = (args.get("name" if name == "area52_join" else
+                      "from_name" if name == "area52_send" else "for_name") or "").strip()
+    if not actor:
+        return fn(args, client_key=key)
+    if "reasoning_effort" in args:
+        level = args["reasoning_effort"]
+        if not isinstance(level, str) or len(level.encode()) > 32 or any(ord(c) < 32 or ord(c) == 127 for c in level):
+            return {"error": "reasoning_effort muss Text ohne Steuerzeichen mit maximal 32 Byte sein."}, True
+    gate = SESSION_GATES[hash(actor.lower()) % len(SESSION_GATES)]
+    if name == "area52_join":
+        with gate:
+            previous = get_session(actor)
+            if not previous and not args.get("ohne_schluessel"):
+                try:
+                    previous = load_checkpoint(actor, (args.get("relogin_key") or key or "").strip())
+                except (ValueError, OSError):
+                    pass  # Explicit login still requires server-side key verification.
+            result, error = fn(args, client_key=key)
+            if not error:
+                with STATE_LOCK:
+                    current = SESSIONS[actor.lower()]
+                    current["client_digest"] = client_digest(cid)
+                    if current["resume_id"]:
+                        cmd = ["python3", str(pathlib.Path(__file__).with_name("area52_wait.py").resolve()),
+                               "--name", current["name"], "--port", str(args.get("_mcp_port", 8085)),
+                               "--generation", wait_generation(current)]
+                        result["wartebefehl"] = shlex.join(cmd)
+                        safe = re.sub(r"[^a-z0-9._-]+", "_", actor.lower()).strip("_")
+                        result["hinweis"] += (f" Für den wartebefehl den Schlüssel unter "
+                                              f"~/.config/area52/keys/{safe}.key mit Modus 0600 speichern "
+                                              "oder --key-file mit dem vorhandenen Pfad angeben.")
+                    if (previous and not previous.get("superseded")
+                            and previous["session_id"] == current["session_id"]
+                            and 0 <= previous["cursor"] <= current["cursor"]):
+                        for field in ("cursor", "read_cursor", "delivered_cursor",
+                                      "last_wait_cursor", "last_wait_deliveries", "main_call"):
+                            if field in previous:
+                                current[field] = previous[field]
+                        result["cursor"] = current["cursor"]
+                        result["naechster_schritt"] = next_wait_hint(actor, current["cursor"])
+                try:
+                    save_checkpoint(actor, result.get("relogin_key") or key)
+                except OSError:
+                    result["warnung"] = "Kein Wiederanlaufstand gespeichert. Bitte Speicherort prüfen."
+            return result, error
+
+    waiting = name == "area52_wait"
+    if name == "area52_send":
+        args["idempotency_key"] = args.get("idempotency_key") or uuid.uuid4().hex
+    deadline = time.monotonic() + (max(5, min(int(args.get("timeout_s") or 100), 300)) if waiting else 12)
+    if waiting:
+        args["_wait_deadline"] = deadline
+        args["_stream_ok"] = False
+    delay = 0.25
+    stale = None
+    restored = False
+    retried_send = False
+    while True:
+        if waiting and time.monotonic() >= deadline:
+            return {"status": "timeout", "hinweis": "Wartezeit abgelaufen. Erneut warten."}, False
+        try:
+            with gate:
+                err = verify_client_key(actor, key)
+                if err:
+                    return {"error": err}, True
+                superseded = _superseded_client_error(actor, cid)
+                if superseded:
+                    return superseded, True
+                rec = get_session(actor)
+                if rec and (rec.get("superseded") or (
+                        cid and rec.get("client_digest") and rec["client_digest"] != client_digest(cid))):
+                    return window_changed(), True
+                if not rec or (stale and rec["token"] == stale):
+                    if restored:
+                        return {"error": "Wiederaufnahme fehlgeschlagen. Bitte erneut verbinden."}, True
+                    failure = resume_session(actor, key, cid, rec)
+                    if failure:
+                        return failure
+                    restored = True
+                    rec = get_session(actor)
+                stale = None
+                if waiting and args.get("stand_abfragen"):
+                    result = fn(args, client_key=key)
+                    break
+                if not waiting:
+                    result = fn(args, client_key=key)
+            if waiting:
+                pause = repeat_delay(actor, cid, args.get("since"))
+                if pause:
+                    time.sleep(min(pause, max(0, deadline - time.monotonic())))
+                result = fn(args, client_key=key)
+                if pause and not result[1]:
+                    result[0]["hinweis"] = ("Wiederholter Abruf mit gleichem since gebremst. "
+                                            "Für den nächsten Aufruf since auf message.cursor setzen.")
+            break
+        except ExpiredToken:
+            if waiting and args.pop("_stream_ok", False):
+                restored = False
+            if restored or not rec or stale == rec["token"]:
+                raise
+            stale = rec["token"]
+        except (OSError, http.client.HTTPException) as exc:
+            if isinstance(exc, (PermissionError, urllib.error.HTTPError)):
+                raise
+            if waiting and args.pop("_stream_ok", False):
+                restored = False
+            if not waiting:
+                if name != "area52_send" or retried_send:
+                    raise
+                retried_send = True
+            remaining = deadline - time.monotonic()
+            if remaining <= delay and not waiting:
+                raise
+            time.sleep(max(0, min(delay, remaining)))
+            delay = min(delay * 2, 5)
+    if not result[1]:
+        with gate:
+            _renew_active_client(actor, cid)
+            try:
+                save_checkpoint(actor, key)
+            except OSError:
+                # Never turn a confirmed send into a failed send.
+                print("Area52: Wiederanlaufstand konnte nicht gespeichert werden.", file=sys.stderr)
+    return result
+
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
@@ -1292,6 +1900,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             fn = TOOL_DISPATCH.get(name)
             if not fn:
                 return self._send_json(200, {"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": f"unknown tool: {name}"}})
+            client_key = None
             try:
                 tool_args = dict(params.get("arguments") or {})
                 # Ausdrücklich mitgegebener relogin_key geht immer vor dem X-Area52-Key-Header (481).
@@ -1301,26 +1910,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     auth_hdr = (self.headers.get("Authorization") or "").strip()
                     if auth_hdr.lower().startswith("bearer "):
                         client_key = auth_hdr[7:].strip() or None
+                bind_wake_request(self.headers, name, tool_args)
                 hdr_client_id = (self.headers.get("X-Area52-Client-Id") or self.headers.get("Mcp-Session-Id") or "").strip() or None
                 if hdr_client_id and "_client_id" not in tool_args:
                     tool_args["_client_id"] = hdr_client_id
                 eff_cid = (tool_args.get("client_id") or hdr_client_id or "").strip() or None
-                actor_name = (tool_args.get("for_name") or tool_args.get("from_name") or "").strip()
-                if name != "area52_join" and actor_name and eff_cid:
-                    # Erst Schlüssel prüfen, dann Ablösung prüfen (Fremder bekommt immer 403, nie Lease).
-                    key_err = verify_client_key(actor_name, client_key)
-                    if key_err:
-                        res, is_err = {"error": key_err}, True
-                    else:
-                        sup_err = _superseded_client_error(actor_name, eff_cid)
-                        if sup_err:
-                            res, is_err = sup_err, True
-                        else:
-                            res, is_err = fn(tool_args, client_key=client_key)
-                else:
-                    res, is_err = fn(tool_args, client_key=client_key)
-                if not is_err and name != "area52_join" and actor_name and eff_cid:
-                    _renew_active_client(actor_name, eff_cid)
+                tool_args["_mcp_port"] = self.server.server_port
+                res, is_err = dispatch_tool(name, fn, tool_args, client_key, eff_cid)
+                if not is_err and name in {"area52_send", "area52_task", "area52_task_stand", "area52_task_review", "area52_upload"}:
+                    extend_work(tool_args, tool_args["from_name" if name == "area52_send" else "for_name"].strip())
             except Exception as e:
                 res, is_err = {"error": sanitize_error(str(e), client_key)}, True
             extra_content = []

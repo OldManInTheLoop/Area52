@@ -586,7 +586,7 @@ if [[ ! -f "$SRC_BIN" && "$SKIP_BUILD" == "0" ]]; then
   if command -v blood >/dev/null 2>&1; then
     echo "Kein fertiges Binary gefunden — baue server/area52-current mit blood …"
     mkdir -p "$SCRIPT_DIR/server"
-    (cd "$SCRIPT_DIR" && blood build --release -o "$SRC_BIN")
+    (cd "$SCRIPT_DIR" && blood pkg fetch && blood build --release -o "$SRC_BIN")
   fi
 fi
 
@@ -623,7 +623,7 @@ cleanup_staging
 mkdir -p "$TARGET_DIR/.staging.public.$STAGE_ID" "$TARGET_DIR/.staging.tools.$STAGE_ID" "$TARGET_DIR/.staging.docs.$STAGE_ID"
 
 cp -rf "$SCRIPT_DIR/public/." "$TARGET_DIR/.staging.public.$STAGE_ID/"
-for f in area52_mcp.py area52_mcp_stdio.py area52_relay.py area52_hook.py area52_wait.py area52_backup.py librarian_bridge.py; do
+for f in area52_mcp.py area52_mcp_stdio.py area52_relay.py area52_hook.py area52_wait.py area52_backup.py; do
   if [[ -f "$SCRIPT_DIR/tools/$f" ]]; then
     cp -f "$SCRIPT_DIR/tools/$f" "$TARGET_DIR/.staging.tools.$STAGE_ID/$f"
     chmod 755 "$TARGET_DIR/.staging.tools.$STAGE_ID/$f"

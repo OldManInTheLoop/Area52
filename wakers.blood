@@ -1,0 +1,64 @@
+namespace area52
+
+// Wecker sind systemd-Dienste des Nutzers. Area52 schaltet nur die hier fest
+// eingetragenen; aus dem Netz kommt nur ein Name mit an oder aus, nie ein Befehl.
+pub struct WakerUnit { pub name: str, pub unit: str }
+
+pub fn waker_units() -> Vec<WakerUnit> {
+    [WakerUnit { name: "Codex", unit: "area52-wecker-codex.service" }]
+}
+
+pub fn find_waker(name: str) -> Option<WakerUnit> {
+    for w in waker_units() {
+        if eq_ignore_ascii_case(w.name, name) {
+            return .Some(w.clone())
+        }
+    }
+    .None
+}
+
+// Liest die Ausgabe von `systemctl show`; .None = Dienst ist nicht eingerichtet.
+pub fn parse_waker(name: str, output: str) -> Option<WakerView> {
+    if !output.contains("LoadState=loaded") {
+        return .None
+    }
+    let on: bool = output.contains("UnitFileState=enabled")
+    let running: bool = output.contains("ActiveState=active")
+    let state: str = if running { "on" } else if on { "waiting" } else { "off" }
+    .Some(WakerView { name: name.clone(), on: on || running, state })
+}
+
+priv fn systemctl(args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { ApiError } {
+    let cmd: std.sys.Command = std.sys.command("systemctl")
+    std.sys.arg(mut cmd, "--user")
+    for a in args {
+        std.sys.arg(mut cmd, a.clone())
+    }
+    std.sys.timeout(mut cmd, 5000000000u64)
+    try {
+        std.sys.Process.run(cmd)?
+    } catch {
+        _ => fail ApiError.Persistence {},
+    }
+}
+
+pub fn list_waker_views() -> WakersResponse needs { std.sys.Process } fails { ApiError } {
+    let views: Vec<WakerView> = []
+    for w in waker_units() {
+        let out: std.sys.Output = systemctl(["show", w.unit.clone(), "-p", "LoadState,ActiveState,UnitFileState"])?
+        if parse_waker(w.name.clone(), out.stdout) is .Some(view) {
+            views.push(view)
+        }
+    }
+    WakersResponse { wakers: views }
+}
+
+pub fn switch_waker(name: str, on: bool) -> WakersResponse needs { std.sys.Process } fails { ApiError } {
+    let waker: WakerUnit = match find_waker(name) {
+        .Some(w) => w,
+        .None => fail ApiError.InvalidRequest {},
+    }
+    let action: str = if on { "enable" } else { "disable" }
+    let _ = systemctl(["--now", action, waker.unit])?
+    list_waker_views()?
+}

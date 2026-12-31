@@ -147,6 +147,13 @@ priv fn area52_serve() needs { std.sys.Host } fails {
     std.sys.Fs.make_dir_all("data")?
     std.sys.Fs.make_dir_all("data/files")?
     let LoadedAll { restored, rooms, settings } = load_all("data")?
+    let catalog: Option<Vec<PluginInfo>> = try installed_plugins()
+    if catalog is .Some(plugins) {
+        settings.plugins = plugins.clone()
+    } else {
+        settings.plugins_error = true
+        let _warning = try { std.sys.Stdio.write_err_bytes("Warning: plugins/installed.json invalid, extensions disabled\n")? } catch { _ => () }
+    }
     let RestoredState { registry, messages, files } = move restored
     provide {
         http.Ticker.None,

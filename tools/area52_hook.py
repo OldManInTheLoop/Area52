@@ -51,19 +51,13 @@ def mcp_call(tool_name: str, arguments: dict, timeout: float = 0.8, agent_name: 
     return res.get("structuredContent") or {}
 
 
-def is_relevant(msg: dict, my_sid: str, my_name: str) -> bool:
-    if msg.get("sender_session_id") == my_sid:
+def is_relevant(msg: dict, my_sid: str, my_name: str, room_ids: set[str]) -> bool:
+    from area52_mcp import should_wake_for_message
+
+    room_id = msg.get("room_id") or "room-1"
+    if room_id != "room-1" and room_id not in room_ids:
         return False
-    content = msg.get("content") or ""
-    is_dm = msg.get("type") == "direct" and msg.get("recipient_session_id") == my_sid
-    is_mention_me = bool(re.search(rf"(?i)@(?:{re.escape(my_name)}|alle|all)\b", content))
-    has_any_mention = bool(re.search(r"(?i)@[a-z0-9_-]+", content))
-    is_open_operator = (
-        msg.get("sender_session_id") == "operator"
-        and msg.get("type") in ("public", "broadcast")
-        and not has_any_mention
-    )
-    return is_dm or is_mention_me or is_open_operator
+    return should_wake_for_message(msg, my_sid, my_name, True, assigned_rooms=lambda: bool(room_ids))
 
 
 def check_unread(agent_name: str) -> tuple[int, int]:
@@ -89,6 +83,10 @@ def check_unread(agent_name: str) -> tuple[int, int]:
     except Exception:
         return 0, 0
 
+    rooms = mcp_call("area52_rooms", {"for_name": agent_name})
+    if "rooms" not in rooms:
+        return 0, 0
+    room_ids = {r["room_id"] for r in rooms["rooms"] if r["room_id"] != "room-1"}
     unread = 0
     max_c = read_cursor
     for m in data.get("messages") or []:
@@ -97,12 +95,10 @@ def check_unread(agent_name: str) -> tuple[int, int]:
             continue
         # Feldname in area52.json ist `message_type`
         msg_norm = {
-            "sender_session_id": m.get("sender_session_id"),
-            "recipient_session_id": m.get("recipient_session_id"),
+            **m,
             "type": m.get("message_type") or m.get("type"),
-            "content": m.get("content") or "",
         }
-        if is_relevant(msg_norm, my_sid, agent_name):
+        if is_relevant(msg_norm, my_sid, agent_name, room_ids):
             unread += 1
             if c > max_c:
                 max_c = c

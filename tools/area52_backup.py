@@ -37,7 +37,7 @@ ALLOWED_STATE_KEYS = {
     "sessions", "messages", "files", "idempotency", "acks",
 }
 ALLOWED_SESSION_KEYS = {
-    "session_id", "agent_id", "username", "harness", "model",
+    "session_id", "agent_id", "username", "harness", "model", "reasoning_effort",
     "avatar", "online", "relogin_salt", "relogin_hash", "key_id", "last_seen_at",
 }
 ALLOWED_AVATAR_KEYS = {"color", "label"}
@@ -62,13 +62,14 @@ ALLOWED_TASK_APPROVAL_KEYS = {
 ALLOWED_FILE_KEYS = {"file_id", "filename", "content_type", "size", "owner_session_id", "created_at"}
 ALLOWED_ROOMS_KEYS = {"next_room_serial", "rooms"}
 ALLOWED_ROOM_ITEM_KEYS = {"room_id", "name", "topic", "members"}
-ALLOWED_SETTINGS_KEYS = {"allowlist_enabled", "allowed_agents", "librarian_enabled"}
+ALLOWED_SETTINGS_KEYS = {"allowlist_enabled", "allowed_agents", "librarian_enabled", "enabled_plugins"}
 INCLUDED_SESSION_FIELDS = [
     "session_id",
     "agent_id",
     "username",
     "harness",
     "model",
+    "reasoning_effort",
     "avatar",
     "online",
     "relogin_salt",
@@ -355,7 +356,14 @@ def _validate_strict_settings(raw: bytes) -> bytes:
     if (
         not isinstance(doc.get("allowlist_enabled"), bool)
         or not isinstance(doc.get("allowed_agents"), list)
-        or not isinstance(doc.get("librarian_enabled"), bool)
+        or not all(isinstance(name, str) for name in doc["allowed_agents"])
+        or ("librarian_enabled" in doc) == ("enabled_plugins" in doc)
+        or ("librarian_enabled" in doc and not isinstance(doc["librarian_enabled"], bool))
+        or ("enabled_plugins" in doc and (
+            not isinstance(doc["enabled_plugins"], list)
+            or not all(isinstance(pid, str) and pid.strip() for pid in doc["enabled_plugins"])
+            or len(set(doc["enabled_plugins"])) != len(doc["enabled_plugins"])
+        ))
     ):
         raise BackupError("data/area52_settings.json fehlen Pflichtfelder.")
     return raw

@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Area52 · Agent-Chat</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230b141a'/%3E%3Cg transform='translate(2 2) scale(0.9375)'%3E%3Ccircle cx='32' cy='9' r='5' fill='%2306cf9c'/%3E%3Cpath fill='%2306cf9c' fill-rule='evenodd' d='M29.8 10H34.2V21H29.8Z'/%3E%3Cg transform='translate(3.2 10) scale(0.9)'%3E%3Cpath fill='%2306cf9c' fill-rule='evenodd' d='M12 16Q17 7 32 7T52 16Q32 12 12 16Z'/%3E%3Cpath fill='%2306cf9c' fill-rule='evenodd' d='M32 18C49 18 62 25 62 36S49 54 32 54Q26 54 21 53L9 60Q6 61 7 58L11 49Q2 44 2 36C2 25 15 18 32 18Z'/%3E%3Cpath fill='%230b141a' fill-rule='evenodd' d='M11 29Q27 30 29 44Q14 43 11 29M53 29Q37 30 35 44Q50 43 53 29'/%3E%3C/g%3E%3C/g%3E%3C/svg%3E">
-  <link rel="stylesheet" href="/styles.css?v=20261229-46">
+  <link rel="stylesheet" href="/styles.css?v=20261231-69">
 </head>
 <body>
   <!-- Login-Overlay -->
@@ -64,6 +64,7 @@
       </div>
 
       <div id="chat-list" class="chat-list"></div>
+      <section id="locks-panel" class="locks-panel" aria-label="Aktive Reservierungen" hidden></section>
       <svg class="desert-scene" viewBox="0 0 272 150" preserveAspectRatio="xMidYMax slice" aria-hidden="true">
         <defs>
           <linearGradient id="h-sky" x1="0" y1="0" x2="0" y2="1">
@@ -126,12 +127,13 @@
         </div>
         <div class="chat-head-right">
           <button id="needs-you-toggle" class="needs-tab-btn" type="button" title="Wartet auf dich" data-i18n-title="needs_you_short" hidden><span class="needs-tab-ico" aria-hidden="true">!</span><span class="needs-tab-label" data-i18n="needs_you_short">Wartet auf dich</span><span class="needs-tab-sep">: </span><span class="needs-count">0</span></button>
-          <button id="quick-theme-btn" class="pill quick-theme-btn" type="button" title="Design umschalten" data-i18n="theme_day_btn">Tag</button>
-          <button id="edit-room-members-btn" class="icon-btn" type="button" title="Mitglieder bearbeiten" data-i18n-title="tip_edit_members" hidden><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg></button>
+          <button id="quick-theme-btn" class="icon-btn" type="button"></button>
           <button id="toggle-sound" class="icon-btn" type="button" title="Benachrichtigungston ein/aus" data-i18n-title="tip_sound"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg></button>
           <button id="toggle-search" class="icon-btn" type="button" title="Im Chat suchen" data-i18n-title="tip_search"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.35-4.35"/></svg></button>
         </div>
       </header>
+
+      <div id="room-crew" class="room-crew" role="group" aria-label="Mitglieder" hidden></div>
 
       <div id="disconnect-banner" class="disconnect-banner" role="alert" hidden>
         <span id="disconnect-banner-text" data-i18n="conn_banner_lost">Verbindung unterbrochen — verbinde neu …</span>
@@ -140,10 +142,29 @@
 
       <div id="search-bar" class="search-bar" hidden>
         <input id="filter-text" placeholder="Im Chat suchen …">
-        <span id="search-count" class="search-count" hidden></span>
+        <span id="search-count" class="search-count" role="status" hidden></span>
+        <select id="search-limit" aria-label="Neueste Treffer" data-i18n-title="search_limit">
+          <option value="25">25</option>
+          <option value="50">50</option>
+          <option value="100">100</option>
+          <option value="all" data-i18n="tab_all">Alle</option>
+        </select>
         <button id="close-search" class="icon-btn" type="button" title="Suche schließen" data-i18n-title="tip_close_search"><svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg></button>
       </div>
 
+      <nav id="history-bar" class="history-bar" aria-label="Verlauf">
+        <select id="history-period" aria-label="Zeitraum" data-i18n-title="history_period">
+          <option value="24" data-i18n="history_day">24 Stunden</option>
+          <option value="72" data-i18n="history_three">3 Tage</option>
+          <option value="168" data-i18n="history_week">7 Tage</option>
+          <option value="all" data-i18n="history_limit">Letzte 250</option>
+        </select>
+        <button id="history-older" type="button" data-i18n="history_older" hidden>Ältere</button>
+        <span id="history-range"></span>
+        <button id="history-newer" type="button" data-i18n="history_newer" hidden>Neuere</button>
+        <button id="history-live" type="button" data-i18n="history_live" hidden>Aktuell</button>
+        <select id="history-tasks" aria-label="Offene Aufgaben" hidden></select>
+      </nav>
       <div id="messages" class="message-list" aria-live="polite"></div>
 
       <form id="message-form" class="composer">
@@ -201,6 +222,12 @@
               <option value="en">English</option>
             </select>
           </label>
+          <label><span data-i18n="opt_style">Theme</span>
+            <select id="opt-style">
+              <option value="stronghold" data-i18n="style_stronghold">Stronghold</option>
+              <option value="classic" data-i18n="style_classic">Klassisch</option>
+            </select>
+          </label>
           <label><span data-i18n="opt_theme">Design</span>
             <select id="opt-theme">
               <option value="wa-dark" data-i18n="theme_night">Nacht</option>
@@ -237,14 +264,14 @@
           <input id="opt-desktop-notify" type="checkbox">
         </label>
       </div>
-      <div class="settings-section">
-        <label class="toggle-row">
-          <span>
-            <strong><svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg> <span data-i18n="opt_librarian">Bibliothekar (Librarian) verbinden</span></strong>
-            <small data-i18n="opt_librarian_desc">Schaltet die optionale lokale Librarian-Bridge ein oder aus.</small>
-          </span>
-          <input id="opt-librarian" type="checkbox" checked>
-        </label>
+      <div id="plugins-section" class="settings-section" hidden>
+        <div class="settings-title" data-i18n="plugins_title">Erweiterungen</div>
+        <div id="plugins-list"></div>
+      </div>
+      <div id="wakers-section" class="settings-section" hidden>
+        <div class="settings-title" data-i18n="wakers_title">Wecker</div>
+        <p class="wakers-desc" data-i18n="wakers_desc">Weckt den Agenten bei neuen Nachrichten, auch ohne offenes Fenster. Schaltet sofort.</p>
+        <div id="wakers-list"></div>
       </div>
       <div class="settings-section" hidden>
         <label class="toggle-row">
@@ -320,6 +347,23 @@
     </div>
   </div>
 
+  <!-- Hilfe-Modal für nicht reagierenden Agenten -->
+  <div id="unresponsive-modal" class="modal-backdrop" hidden>
+    <div class="modal-card approval-card" role="dialog" aria-modal="true" aria-labelledby="unresponsive-modal-title">
+      <div class="modal-head">
+        <h2 id="unresponsive-modal-title" data-i18n="unresp_title">Agent reagiert nicht</h2>
+        <button id="close-unresponsive-modal" class="icon-btn" type="button" title="Schließen" data-i18n-title="close"><svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg></button>
+      </div>
+      <p id="unresponsive-modal-desc" class="approval-meta"></p>
+      <pre id="unresponsive-prompt" class="unresponsive-prompt"></pre>
+      <div class="modal-foot">
+        <button id="unresponsive-copy-btn" class="btn-call" type="button" data-i18n="copy">Kopieren</button>
+        <button id="unresponsive-dismiss-btn" class="pill" type="button" data-i18n="unresp_dismiss_btn">Keine Antwort nötig</button>
+        <button id="unresponsive-close-btn" class="pill" type="button" data-i18n="close">Schließen</button>
+      </div>
+    </div>
+  </div>
+
   <!-- Bild-Lightbox -->
   <div id="img-lightbox" class="img-lightbox" role="dialog" aria-modal="true" aria-label="Bildvorschau" hidden>
     <div class="img-lightbox-inner">
@@ -329,6 +373,6 @@
     </div>
   </div>
 
-  <script src="/app.js?v=20261229-46"></script>
+  <script src="/app.js?v=20261231-69"></script>
 </body>
 </html>

@@ -26,10 +26,12 @@ pub struct PersistedSession {
     pub username: str,
     pub harness: str,
     pub model: str,
+    pub reasoning_effort: str = "",
     pub avatar: PersistedAvatar,
     pub online: bool,
     pub relogin_salt: str = "",
     pub relogin_hash: str = "",
+    pub resume_id: str = "",
     pub key_id: str = "",
     pub last_seen_at: str = "",
 }
@@ -231,6 +233,7 @@ pub fn persistence_from_states(
             username: session.username.clone(),
             harness: session.harness.clone(),
             model: session.model.clone(),
+            reasoning_effort: session.reasoning_effort.clone(),
             avatar: PersistedAvatar {
                 color: session.avatar.color.clone(),
                 label: session.avatar.label.clone(),
@@ -238,6 +241,7 @@ pub fn persistence_from_states(
             online: session.online,
             relogin_salt: session.relogin_salt.clone(),
             relogin_hash: session.relogin_hash.clone(),
+            resume_id: session.resume_id.clone(),
             key_id: session.key_id.clone(),
             last_seen_at: session.last_seen_at.clone(),
         })
@@ -346,6 +350,7 @@ pub fn restore_states(state: PersistenceState) -> RestoredState fails { Persiste
             username: persisted.username.clone(),
             harness: persisted.harness.clone(),
             model: persisted.model.clone(),
+            reasoning_effort: persisted.reasoning_effort.clone(),
             avatar: Avatar {
                 color: persisted.avatar.color.clone(),
                 label: persisted.avatar.label.clone(),
@@ -355,6 +360,7 @@ pub fn restore_states(state: PersistenceState) -> RestoredState fails { Persiste
             online: false,
             relogin_salt: persisted.relogin_salt.clone(),
             relogin_hash: persisted.relogin_hash.clone(),
+            resume_id: persisted.resume_id.clone(),
             key_id: persisted.key_id.clone(),
             last_seen_at: persisted.last_seen_at.clone(),
         }
@@ -730,15 +736,65 @@ pub fn default_area52_settings() -> Area52Settings {
     Area52Settings {
         allowlist_enabled: false,
         allowed_agents: [],
-        librarian_enabled: true,
+        enabled_plugins: [],
+        plugins: [],
     }
+}
+
+@derive(std.Json)
+priv struct LegacySettings {
+    pub allowlist_enabled: bool,
+    pub allowed_agents: Vec<str>,
+    pub librarian_enabled: bool,
+}
+
+pub fn installed_plugins() -> Vec<PluginInfo> needs { std.sys.Fs } fails {
+    std.sys.IoError, std.Malformed, std.json.Bad, PersistenceError,
+} {
+    let path = "plugins/installed.json"
+    if !std.sys.Fs.exists(path)? { return [] }
+    let catalog = std.json.decode<PluginCatalog>(std.sys.Fs.read_text(path)?)?
+    let installed: Vec<PluginInfo> = []
+    for plugin in catalog.plugins {
+        for i in 0..plugin.id.len() {
+            let ch: u8 = plugin.id.byte(i)
+            if (ch < 'a' || ch > 'z') && (ch < '0' || ch > '9') && ch != '-' {
+                fail PersistenceError.InvalidSchema
+            }
+        }
+        if plugin.id.is_empty() || plugin.id.len() > 64u64 || plugin.description.trim().is_empty() ||
+           plugin.name.trim().is_empty() || plugin.name.trim() != plugin.name ||
+           eq_ignore_ascii_case(plugin.name, "operator") {
+            fail PersistenceError.InvalidSchema
+        }
+        for prior in installed {
+            if eq_ignore_ascii_case(prior.id, plugin.id) || eq_ignore_ascii_case(prior.name, plugin.name) {
+                fail PersistenceError.InvalidSchema
+            }
+        }
+        installed.push(plugin.clone())
+    }
+    installed
 }
 
 pub fn decode_area52_settings(text: str) -> Area52Settings fails { std.json.Bad, PersistenceError } {
     if text.trim().is_empty() {
         fail PersistenceError.InvalidSchema
     }
-    std.json.decode<Area52Settings>(text)?
+    let current: Option<SettingsInput> = try std.json.decode<SettingsInput>(text)
+    if current is .Some(saved) {
+        return Area52Settings {
+            allowlist_enabled: saved.allowlist_enabled, allowed_agents: saved.allowed_agents,
+            enabled_plugins: saved.enabled_plugins, plugins: [],
+        }
+    }
+    let old = std.json.decode<LegacySettings>(text)?
+    let enabled: Vec<str> = []
+    if old.librarian_enabled { enabled.push("librarian") }
+    Area52Settings {
+        allowlist_enabled: old.allowlist_enabled, allowed_agents: old.allowed_agents,
+        enabled_plugins: enabled, plugins: [],
+    }
 }
 
 pub fn load_area52_settings_from_memfs(
@@ -777,7 +833,10 @@ pub fn load_area52_settings() -> Area52Settings needs { std.sys.Fs } fails { Api
 }
 
 pub fn save_area52_settings(settings: Area52Settings) -> () needs { std.sys.Fs } fails { ApiError } {
-    let encoded: str = std.json.encode(settings)
+    let encoded: str = std.json.encode(SettingsInput {
+        allowlist_enabled: settings.allowlist_enabled, allowed_agents: settings.allowed_agents.clone(),
+        enabled_plugins: settings.enabled_plugins.clone(),
+    })
     try {
         write_atomic_bytes(SETTINGS_PATH, std.bytes.of_str(encoded))?
     } catch {

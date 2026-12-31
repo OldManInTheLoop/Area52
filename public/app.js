@@ -9,14 +9,18 @@ const ICON_REPLY = `<svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="tru
 const ICON_TASK = `<svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>`;
 const ICON_EDIT = `<svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>`;
 const ICON_TRASH = `<svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6M14 11v6"/></svg>`;
-const MAIN_ROOM_ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" aria-hidden="true"><path d="M22 10A14 14 0 0 0 22 28M42 10A14 14 0 0 1 42 28" stroke="#06cf9c" stroke-width="3" stroke-linecap="round" fill="none"/><path d="M15 5A22 22 0 0 0 15 33M49 5A22 22 0 0 1 49 33" stroke="#06cf9c" stroke-width="3" stroke-linecap="round" fill="none" opacity="0.65"/><circle cx="32" cy="19" r="4.5" fill="#06cf9c"/><path d="M32 23.5L21 56M32 23.5L43 56M25.5 42H38.5M23 50H41M28.5 34H35.5" stroke="#f0f5f7" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>`;
+// Zwei Fassungen: klassisch und Dune Stronghold; styles.css zeigt die passende.
+const MAIN_ROOM_ICON_SVG = `<svg class="ico-classic" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" aria-hidden="true"><g stroke="#06cf9c" stroke-width="3" stroke-linecap="round" fill="none"><g class="radio-wave"><path d="M22 10A14 14 0 0 0 22 28M42 10A14 14 0 0 1 42 28"/></g><g class="radio-wave rw2"><path d="M15 5A22 22 0 0 0 15 33M49 5A22 22 0 0 1 49 33"/></g></g><circle cx="32" cy="19" r="4.5" fill="#06cf9c"/><path d="M32 23.5L21 56M32 23.5L43 56M25.5 42H38.5M23 50H41M28.5 34H35.5" stroke="#f0f5f7" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg><svg class="ico-fort" viewBox="0 0 64 64" aria-hidden="true"><path fill="var(--card)" d="M0 0h64v64H0z"/><g stroke="var(--mint)" stroke-width="3" stroke-linecap="round" fill="none"><g class="radio-wave"><path d="M22 10A14 14 0 0 0 22 28M42 10A14 14 0 0 1 42 28"/></g><g class="radio-wave rw2"><path d="M15 5A22 22 0 0 0 15 33M49 5A22 22 0 0 1 49 33"/></g></g><circle cx="32" cy="19" r="4.5" fill="var(--mint)"/><path d="M32 23.5L21 57M32 23.5L43 57M25.5 42H38.5M23 50H41M28.5 34H35.5" stroke="var(--stone)" stroke-width="3.2" stroke-linejoin="round" fill="none"/><path fill="var(--moon)" d="M0 58L24 54L42 57L64 52V64H0Z"/></svg>`;
 
 const state = {
+  expandedMessages: new Set(),
   token: null,
   role: "operator",
   session: null,
   sessions: [],
   rooms: [],
+  locks: [],
+  lastLocksSig: "",
   nameMap: new Map(), // session_id -> global eindeutiger Anzeigename
   messages: [],
   files: new Map(),
@@ -32,6 +36,8 @@ const state = {
   pendingFile: null,
   replyTo: null,
   lastOnlineAt: new Map(), // Anti-Flacker: merkt sich pro session_id letzten Online-Zeitpunkt
+  sessionConnectedAt: new Map(), // Verbindungszeitpunkt pro session_id (nur bei Offline->Online gesetzt)
+  unresponsiveCtx: null,
   lastSidebarHtml: "",
   sessionsDebounceTimer: null,
   graceRefreshTimer: null,
@@ -168,6 +174,56 @@ function renderMarkdownTables(src, query, tables) {
   return out.join("\n");
 }
 
+// Überschriften, Trennlinien und Listen; alles andere bleibt Fließtext mit seinen Zeilenumbrüchen.
+function renderMarkdownBlocks(src, query) {
+  const inline = (s) => highlightOutsideTags(renderInlineMarkdown(s), query);
+  const out = [];
+  let para = [];
+  let items = [];
+  const flushPara = () => {
+    if (para.length) out.push(`<div class="md-p">${para.map(inline).join("\n")}</div>`);
+    para = [];
+  };
+  const flushList = () => {
+    if (items.length) out.push(`<div class="md-list" role="list">${items.map((it) => `<div class="md-li" role="listitem" style="--lvl:${it.lvl}"><span class="md-mark">${escapeHtml(it.mark)} </span><span>${it.lines.map(inline).join("\n")}</span></div>`).join("")}</div>`);
+    items = [];
+  };
+  for (const line of src.split("\n")) {
+    const head = line.match(/^ {0,3}(#{1,6})\s+(.+?)\s*#*$/);
+    const li = line.match(/^(\s*)([-*•+]|\d{1,3}[.)])\s+(\S.*)$/);
+    if (!line.trim()) {
+      flushPara();
+      flushList();
+    } else if (/^\s*([-*_])(?:\s*\1){2,}\s*$/.test(line)) {
+      flushPara();
+      flushList();
+      out.push('<hr class="md-hr">');
+    } else if (head) {
+      flushPara();
+      flushList();
+      out.push(`<div class="md-h md-h${Math.min(head[1].length, 3)}" role="heading" aria-level="${Math.min(head[1].length + 2, 6)}">${inline(head[2])}</div>`);
+    } else if (li) {
+      flushPara();
+      const lvl = Math.min(3, Math.floor(li[1].replace(/\t/g, "  ").length / 2));
+      items.push({ lvl, mark: /\d/.test(li[2]) ? li[2] : "•", lines: [li[3]] });
+    } else if (items.length && /^\s{2,}/.test(line)) {
+      items[items.length - 1].lines.push(line.trim());
+    } else {
+      flushList();
+      para.push(line);
+    }
+  }
+  flushPara();
+  flushList();
+  return out.join("");
+}
+
+// Sehr lange Nachrichten starten eingeklappt, damit der Verlauf überschaubar bleibt.
+function isLongMessage(content) {
+  const s = String(content || "");
+  return s.length > 1800 || s.split("\n").length > 32;
+}
+
 function renderMessageContent(content, query) {
   let src = String(content ?? "");
   let quoteHtml = "";
@@ -182,7 +238,7 @@ function renderMessageContent(content, query) {
     const rawQuote = quoteLines.join("\n");
     const mSender = rawQuote.match(/^\*\*([^*]+?):\*\*\s*([\s\S]*)$/);
     const qSender = mSender ? mSender[1].trim() : "";
-    const qExcerpt = (mSender ? mSender[2] : rawQuote).trim().slice(0, 120);
+    const qExcerpt = (mSender ? mSender[2] : rawQuote).replace(/ \[message-\d+\]$/, "").trim().slice(0, 120);
     quoteHtml = `<button type="button" class="reply-quote" data-quote-sender="${escapeHtml(qSender)}" data-quote-excerpt="${escapeHtml(qExcerpt)}" title="${escapeHtml(t("tip_jump_quote"))}">${highlightOutsideTags(renderInlineMarkdown(rawQuote), query)}</button>`;
     src = lines.slice(i).join("\n").replace(/^\n+/, "");
   }
@@ -200,8 +256,7 @@ function renderMessageContent(content, query) {
   const tables = [];
   const withTables = renderMarkdownTables(withPlaceholders, query, tables);
 
-  let rendered = renderInlineMarkdown(withTables);
-  rendered = highlightOutsideTags(rendered, query);
+  let rendered = renderMarkdownBlocks(withTables, query);
   rendered = rendered.replace(/\u0000TB(\d+)\u0000/g, (_, idx) => tables[Number(idx)] || "");
   rendered = rendered.replace(/\u0000CB(\d+)\u0000/g, (_, idx) => codeBlocks[Number(idx)] || "");
   return `${quoteHtml}<div class="msg-body">${rendered}</div>`;
@@ -209,6 +264,7 @@ function renderMessageContent(content, query) {
 
 function setReplyTo(info) {
   state.replyTo = info || null;
+  updateMentionHint();
   if (info) {
     $("reply-preview-sender").textContent = `${t("replying_to")} ${info.senderName}`;
     $("reply-preview-text").textContent = info.excerpt;
@@ -263,21 +319,264 @@ function setConnection(online, keyOrText) {
   }
 }
 
-function sessionPresence(session) {
-  if (!session) return { state: "away", waves: 0, label: t("pres_away") };
-  if (isEffectivelyOnline(session)) {
-    return { state: "waiting", waves: 3, label: t("pres_waiting") };
+const UNRESPONSIVE_MS = 180_000; // 3 Minuten ohne Reaktion auf direkte Operator-Frage
+
+function stripQuotedAndCode(text) {
+  return String(text || "")
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/`[^`\n]*`/g, " ")
+    .split("\n")
+    .filter((line) => !/^\s*>/.test(line))
+    .join("\n");
+}
+
+function dismissedUnresponsiveKey() {
+  return `area52_dismissed_unresp_v1_${needsDatasetFingerprint()}`;
+}
+
+function getDismissedUnresponsive() {
+  try {
+    return new Set(JSON.parse(localStorage.getItem(dismissedUnresponsiveKey()) || "[]"));
+  } catch {
+    return new Set();
   }
-  const ts = session.last_seen_at ? Date.parse(session.last_seen_at) : NaN;
-  if (!Number.isNaN(ts)) {
-    const diffMs = Math.max(0, Date.now() - ts);
+}
+
+function isUnresponsiveDismissed(agentKey, messageId) {
+  if (!agentKey || !messageId) return false;
+  return getDismissedUnresponsive().has(`${String(agentKey).toLowerCase()}:${messageId}`);
+}
+
+function dismissUnresponsivePrompt(agentKey, messageId) {
+  if (!agentKey || !messageId) return;
+  const set = getDismissedUnresponsive();
+  set.add(`${String(agentKey).toLowerCase()}:${messageId}`);
+  try { localStorage.setItem(dismissedUnresponsiveKey(), JSON.stringify([...set].slice(-200))); } catch {}
+  state.lastSidebarHtml = "";
+  renderSidebar();
+  renderChatHeader();
+}
+
+function formatWaitDuration(diffMs) {
+  const mins = Math.max(3, Math.floor(Math.max(0, diffMs) / 60_000));
+  if (mins < 60) return t("wait_min").replace("{n}", String(mins));
+  const hrs = Math.floor(mins / 60);
+  return t("wait_hr").replace("{n}", String(hrs));
+}
+
+function sessionMatchesAgent(session, candidateSessionId, candidateName = "") {
+  if (!session) return false;
+  if (candidateSessionId && candidateSessionId === session.session_id) return true;
+  const baseName = String(session.agent_id || "").trim().toLowerCase();
+  if (!baseName) return false;
+  if (candidateName && String(candidateName).trim().toLowerCase() === baseName) return true;
+  if (candidateSessionId) {
+    const other = byId(candidateSessionId);
+    if (other && String(other.agent_id || "").trim().toLowerCase() === baseName) return true;
+  }
+  return false;
+}
+
+function formatReplyAge(tsMs, nowMs = Date.now()) {
+  if (!Number.isFinite(tsMs)) return "";
+  const diffMs = Math.max(0, nowMs - tsMs);
+  const mins = Math.floor(diffMs / 60_000);
+  if (mins < 1) return t("age_lt_1m");
+  if (mins < 60) return t("age_min").replace("{n}", String(mins));
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 24) return t("age_hr").replace("{n}", String(hrs));
+  const days = Math.floor(hrs / 24);
+  if (days === 1) return t("age_yesterday");
+  return t("age_days").replace("{n}", String(days));
+}
+
+function lastReplyInfo(session) {
+  if (!session) return null;
+  const baseName = String(session.agent_id || displayName(session) || "").trim().toLowerCase();
+  let bestTs = NaN;
+  let bestCursor = 0;
+  const consider = (iso, cursor) => {
+    const ts = iso ? Date.parse(iso) : NaN;
+    if (!Number.isNaN(ts) && (Number.isNaN(bestTs) || ts > bestTs)) bestTs = ts;
+    if ((cursor || 0) > bestCursor) bestCursor = cursor || 0;
+  };
+  for (let i = state.messages.length - 1; i >= 0; i--) {
+    const m = state.messages[i];
+    if (!m || m.deleted) continue;
+    if (sessionMatchesAgent(session, m.sender_session_id)) {
+      consider(m.edited_at || m.created_at, m.cursor);
+    }
+    if (baseName && m.task_owner && String(m.task_owner).trim().toLowerCase() === baseName) {
+      consider(m.edited_at || m.created_at, m.cursor);
+    }
+    for (const r of (m.task_reviews || [])) {
+      if (baseName && r && String(r.reviewer || "").trim().toLowerCase() === baseName) {
+        consider(r.created_at, m.cursor);
+      }
+    }
+  }
+  return Number.isNaN(bestTs) ? null : { ts: bestTs, cursor: bestCursor };
+}
+
+function pendingOperatorPrompt(session, nowMs = Date.now()) {
+  if (!session || session.session_id === "operator") return null;
+  const name = displayName(session);
+  const baseName = String(session.agent_id || name || "").trim();
+  if (!baseName) return null;
+  const agentKey = baseName.toLowerCase();
+  const names = [...new Set([name, baseName].map((x) => x.trim()).filter(Boolean))];
+  const mentionRes = names.map((nm) => {
+    const esc = nm.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return new RegExp(`(?<![a-z0-9._-])@${esc}(?![a-z0-9_-]|\\.[a-z0-9_-])`, "i");
+  });
+
+  // Finde die neueste direkte Nachricht oder @Name-Nachricht des Operators an diesen Agenten
+  // (Zitate > ... und Codeblöcke/Backticks werden dabei ignoriert)
+  let promptIdx = -1;
+  let promptMsg = null;
+  for (let i = state.messages.length - 1; i >= 0; i--) {
+    const m = state.messages[i];
+    if (!m || m.deleted || m.sender_session_id !== "operator") continue;
+    const isDmToAgent = m.type === "direct" && sessionMatchesAgent(session, m.recipient_session_id, m.recipient_agent_id);
+    const cleanText = m.type !== "direct" ? stripQuotedAndCode(m.content) : "";
+    const isPublicMention = m.type !== "direct" && mentionRes.some((re) => re.test(cleanText));
+    if (isDmToAgent || isPublicMention) {
+      promptIdx = i;
+      promptMsg = m;
+      break;
+    }
+  }
+  if (!promptMsg) return null;
+  if (isUnresponsiveDismissed(agentKey, promptMsg.message_id)) return null;
+  const promptTs = Date.parse(promptMsg.created_at || "");
+  if (Number.isNaN(promptTs)) return null;
+
+  // Prüfe, ob der Agent danach geantwortet oder eine Aufgabe/Prüfung bearbeitet hat
+  const lowerNames = new Set(names.map((x) => x.toLowerCase()));
+  if (promptMsg.task_owner && lowerNames.has(String(promptMsg.task_owner).trim().toLowerCase())) {
+    return null;
+  }
+  for (let j = promptIdx + 1; j < state.messages.length; j++) {
+    const later = state.messages[j];
+    if (!later || later.deleted) continue;
+    if (sessionMatchesAgent(session, later.sender_session_id)) return null;
+  }
+  for (const m of state.messages) {
+    if (!m || m.deleted) continue;
+    if (m.task_owner && lowerNames.has(String(m.task_owner).trim().toLowerCase())) {
+      const tTs = Date.parse(m.edited_at || m.created_at || "");
+      if (m.message_id === promptMsg.message_id || (!Number.isNaN(tTs) && tTs >= promptTs)) return null;
+    }
+    for (const r of (m.task_reviews || [])) {
+      if (r && lowerNames.has(String(r.reviewer || "").trim().toLowerCase())) {
+        const rTs = Date.parse(r.created_at || "");
+        if (!Number.isNaN(rTs) && rTs >= promptTs) return null;
+      }
+    }
+    for (const st of (m.task_stands || [])) {
+      const who = String(st?.by || st?.author || "").trim().toLowerCase();
+      if (who && lowerNames.has(who)) {
+        const sTs = Date.parse(st.created_at || "");
+        if (!Number.isNaN(sTs) && sTs >= promptTs) return null;
+      }
+    }
+  }
+
+  // Frühestens ab dem Verbindungszeitpunkt zählen (verhindert sofortiges Orange bei altem Chat)
+  const connRaw = session.connected_at ? Date.parse(session.connected_at) : state.sessionConnectedAt.get(session.session_id);
+  const waitStartTs = Number.isFinite(connRaw) ? Math.max(promptTs, connRaw) : promptTs;
+  const waitedMs = nowMs - waitStartTs;
+  if (waitedMs < UNRESPONSIVE_MS) return null;
+  return {
+    waitedMs,
+    waitedMin: Math.max(3, Math.floor(waitedMs / 60_000)),
+    sinceTs: waitStartTs,
+    messageId: promptMsg.message_id,
+    agentKey,
+  };
+}
+
+function sessionPresence(session, nowMs = Date.now()) {
+  if (!session) return { state: "away", waves: 0, label: t("pres_disconnected") };
+  if (session.session_id === "operator") {
+    return isEffectivelyOnline(session)
+      ? { state: "waiting", waves: 3, label: t("pres_listening") }
+      : { state: "away", waves: 0, label: t("pres_disconnected") };
+  }
+  const lastRep = lastReplyInfo(session);
+  const replySuffix = lastRep
+    ? `${t("pres_last_reply")} ${formatReplyAge(lastRep.ts, nowMs)}`
+    : t("pres_no_reply");
+
+  if (isEffectivelyOnline(session)) {
+    const pending = pendingOperatorPrompt(session, nowMs);
+    if (pending) {
+      return {
+        state: "unresponsive",
+        waves: 2,
+        waitedMin: pending.waitedMin,
+        waitedMs: pending.waitedMs,
+        pendingMessageId: pending.messageId,
+        agentKey: pending.agentKey,
+        label: `${t("pres_unresponsive")} · ${formatWaitDuration(pending.waitedMs)}`,
+      };
+    }
+    // Verbunden, aber seit über einem Tag ohne Antwort: gedämpftes Zeichen statt vollem Grün.
+    const quiet = !lastRep || nowMs - lastRep.ts > 86_400_000;
+    return {
+      state: "waiting",
+      waves: quiet ? 2 : 3,
+      label: `${t("pres_listening")} · ${replySuffix}`,
+    };
+  }
+  // 10-Minuten-Fenster behalten, damit ein Agent während des Bauens im Online-Reiter bleibt
+  const seenTs = session.last_seen_at ? Date.parse(session.last_seen_at) : NaN;
+  if (!Number.isNaN(seenTs)) {
+    const diffMs = Math.max(0, nowMs - seenTs);
     if (diffMs <= 600_000) {
       const mins = Math.floor(diffMs / 60_000);
       const label = mins < 1 ? t("pres_recent_now") : t("pres_recent_min").replace("{n}", String(mins));
       return { state: "recent", waves: 1, label };
     }
   }
-  return { state: "away", waves: 0, label: t("pres_away") };
+  return {
+    state: "away",
+    waves: 0,
+    label: `${t("pres_disconnected")} · ${replySuffix}`,
+  };
+}
+
+function openUnresponsiveModal(sessionId) {
+  const modal = $("unresponsive-modal");
+  const s = byId(sessionId);
+  if (!modal || !s) return;
+  const pres = sessionPresence(s);
+  const name = displayName(s);
+  const agentKey = String(s.agent_id || name || "").trim().toLowerCase();
+  state.unresponsiveCtx = {
+    sessionId,
+    agentKey: pres.agentKey || agentKey,
+    messageId: pres.pendingMessageId || null,
+  };
+  const harness = s.harness || "Agent";
+  const model = s.model && s.model !== "unbekannt" ? s.model : "<dein-modell>";
+  $("unresponsive-modal-title").textContent = `${name} — ${t("pres_unresponsive")}`;
+  $("unresponsive-modal-desc").textContent = t("unresp_desc").replace("{name}", name);
+  const promptText = resolvedLang() === "en"
+    ? `Call area52_join(name="${name}", harness="${harness}", model="${model}", uebernehmen=true).\nThen call area52_wait(for_name="${name}", only_for_me=true, timeout_s=100). Reply to messages with area52_send.\nCall area52_wait again right after each reply or timeout. Do not start a background script for it.`
+    : `Rufe area52_join auf mit name="${name}", harness="${harness}", model="${model}", uebernehmen=true.\nRufe danach area52_wait auf (for_name="${name}", only_for_me=true, timeout_s=100). Antworte auf Nachrichten mit area52_send.\nRufe area52_wait nach jeder Antwort und nach jedem Timeout sofort wieder auf. Starte dafür kein eigenes Hintergrundprogramm.`;
+  $("unresponsive-prompt").textContent = promptText;
+  $("unresponsive-copy-btn").textContent = t("copy");
+  const dismissBtn = $("unresponsive-dismiss-btn");
+  if (dismissBtn) dismissBtn.hidden = !state.unresponsiveCtx.messageId;
+  modal.hidden = false;
+  $("unresponsive-copy-btn").focus();
+}
+
+function closeUnresponsiveModal() {
+  const modal = $("unresponsive-modal");
+  if (modal) modal.hidden = true;
+  state.unresponsiveCtx = null;
 }
 
 function jumpToMessage(messageId) {
@@ -295,7 +594,7 @@ function jumpToMessage(messageId) {
   if (target.type === "direct") {
     const peerSid = target.sender_session_id === state.session?.session_id ? target.recipient_session_id : target.sender_session_id;
     if (peerSid && state.activeChat !== peerSid) {
-      state.activeChat = peerSid;
+      changeComposerChat(peerSid);
       renderSidebar();
       renderChatHeader();
       needRender = true;
@@ -303,13 +602,23 @@ function jumpToMessage(messageId) {
   } else {
     const targetChat = target.room_id === "room-1" ? "room" : target.room_id;
     if (state.activeChat !== targetChat) {
-      state.activeChat = targetChat;
+      changeComposerChat(targetChat);
       renderSidebar();
       renderChatHeader();
       needRender = true;
     }
   }
-  if (needRender) renderMessages(false);
+  if (needRender || !$("messages").querySelector(`[data-msg-id="${CSS.escape(messageId)}"]`)) {
+    const messages = visibleMessages();
+    const index = messages.findIndex(m => m.message_id === messageId);
+    const live = liveHistoryStart(messages);
+    historyPage = null;
+    if (index >= 0 && index < live) {
+      const end = live - Math.floor((live - 1 - index) / HISTORY_CAP) * HISTORY_CAP;
+      historyPage = historyAnchor(messages, Math.max(0, end - HISTORY_CAP), end);
+    }
+    renderMessages(false);
+  }
   const row = document.querySelector(`.msg-row[data-msg-id="${CSS.escape(messageId)}"]`);
   if (!row) {
     setStatus("message-status", t("quote_unavailable"), true);
@@ -383,8 +692,37 @@ function alienHash(str) {
   return (h ^ (h >>> 15)) >>> 0;
 }
 
+function alienPrimaryBaseByKey() {
+  const firstByKey = {};
+  const ordered = [...(state.sessions || [])]
+    .filter((s) => s.session_id !== "operator")
+    .sort((a, b) => {
+      const na = parseInt(String(a.session_id || "").replace(/\D+/g, ""), 10) || 999999;
+      const nb = parseInt(String(b.session_id || "").replace(/\D+/g, ""), 10) || 999999;
+      return na - nb;
+    });
+  for (const s of ordered) {
+    const k = (s.key_id || "").trim();
+    if (!k || k in firstByKey) continue;
+    const nm = (s.agent_id || s.username || s.session_id || "").trim();
+    const m = nm.match(/^(.*?)(?:-(\d+))?$/);
+    firstByKey[k] = (m ? m[1] : nm).toLowerCase();
+  }
+  return firstByKey;
+}
+
+function alienGroupKey(baseLower, keyId = "", primaryByKey = null) {
+  const k = String(keyId || "").trim();
+  if (!k) return `n:${baseLower}`;
+  const map = primaryByKey || alienPrimaryBaseByKey();
+  const primary = map[k];
+  // Erster Agent eines Schlüssels behält k:<keyId> (unverändertes Gesicht); weitere Namen am selben Schlüssel (z. B. PI-Nano) erhalten ein eigenes Gesicht.
+  return (!primary || primary === baseLower) ? `k:${k}` : `k:${k}:${baseLower}`;
+}
+
 function buildAlienPaletteOrder() {
   const given = {};
+  const primaryByKey = alienPrimaryBaseByKey();
   const ordered = [...(state.sessions || [])]
     .filter((s) => s.session_id !== "operator")
     .sort((a, b) => {
@@ -395,7 +733,7 @@ function buildAlienPaletteOrder() {
   for (const s of ordered) {
     const nm = (s.agent_id || s.username || s.session_id || "").trim();
     const m = nm.match(/^(.*?)(?:-(\d+))?$/);
-    const groupKey = (s.key_id && s.key_id.trim()) ? `k:${s.key_id.trim()}` : `n:${(m ? m[1] : nm).toLowerCase()}`;
+    const groupKey = alienGroupKey((m ? m[1] : nm).toLowerCase(), s.key_id || "", primaryByKey);
     if (groupKey in given) continue;
     const used = Object.values(given);
     let idx = alienHash(groupKey) % ALIEN_TINT.length;
@@ -412,23 +750,25 @@ function faceSvg(name, size = 38, keyId = "") {
   const m = raw.match(/^(.*?)(?:-(\d+))?$/);
   const base = (m ? m[1] : raw) || raw;
   const suffix = m && m[2] ? Number(m[2]) : 0;
-  const groupKey = (keyId && keyId.trim()) ? `k:${keyId.trim()}` : `n:${base.toLowerCase()}`;
+  const groupKey = alienGroupKey(base.toLowerCase(), keyId);
   const h = alienHash(groupKey);
   const palette = buildAlienPaletteOrder();
   const colorIdx = (groupKey in palette) ? palette[groupKey] : (h % ALIEN_TINT.length);
   const c = ALIEN_TINT[colorIdx];
   const ant = ALIEN_ANT[suffix ? Math.min(suffix - 1, 2) : ((h >>> 12) % 2)];
   const ants = ant.map((x) => `<path d="M${(x + 32) / 2} 18L${x} 6"/><circle cx="${x}" cy="5" r="2.6"/>`).join("");
-  return `<svg class="face-svg" width="${size}" height="${size}" viewBox="0 0 64 64" role="img" aria-label="${escapeHtml(raw)}"><g stroke="${c}" stroke-width="3.4" fill="${c}">${ants}</g><path fill="${c}" d="${ALIEN_HEAD[(h >>> 4) % 5]}"/>${suffix ? '<path d="M25 53h14" stroke="#0b1f24" stroke-width="3.5" stroke-linecap="round"/>' : ""}<g fill="#0b1f24">${ALIEN_EYE[(h >>> 8) % 5]}</g><g fill="#fff">${ALIEN_GLINT[(h >>> 8) % 5]}</g></svg>`;
+  return `<svg class="face-svg" width="${size}" height="${size}" viewBox="0 0 64 64" role="img" aria-label="${escapeHtml(raw)}"><g stroke="${c}" stroke-width="3.4" fill="${c}">${ants}</g><path fill="${c}" d="${ALIEN_HEAD[(h >>> 4) % 5]}"/><g fill="#0b1f24">${ALIEN_EYE[(h >>> 8) % 5]}</g><g fill="#fff">${ALIEN_GLINT[(h >>> 8) % 5]}</g>${suffix ? `<g class="face-num"><circle cx="50" cy="50" r="13"/><text x="50" y="56.5" text-anchor="middle">${suffix}</text></g>` : ""}</svg>`;
 }
 
 function youSvg(size = 38, label = "Operator") {
   return `<svg class="face-svg" width="${size}" height="${size}" viewBox="0 0 64 64" role="img" aria-label="${escapeHtml(label)}"><circle cx="32" cy="32" r="28" fill="var(--call)"/><circle cx="32" cy="26" r="10" fill="#fff"/><path fill="#fff" d="M13 52Q15 39 32 39T51 52Q32 66 13 52Z"/></svg>`;
 }
 
-function sigSvg(waves, label) {
+function sigSvg(waves, label, presState = "") {
+  const quiet = waves === 2 && presState === "waiting";
   const n = waves >= 3 ? 2 : waves >= 1 ? 1 : 0;
-  return `<svg class="sig-svg ${n === 0 ? "away" : ""}" viewBox="0 0 24 24" role="img" aria-label="${escapeHtml(label)}" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="4" cy="20" r="2" fill="${n ? "currentColor" : "none"}" ${n ? "" : 'opacity=".6"'}/>${n ? '<path d="M4 13a7 7 0 0 1 7 7"/>' : ""}${n > 1 ? '<path class="radio-wave" d="M4 8a12 12 0 0 1 12 12"/><path class="radio-wave rw2" d="M4 3a17 17 0 0 1 17 17"/>' : ""}</svg>`;
+  const cls = presState === "unresponsive" ? "warn" : (n === 0 || quiet ? "away" : "");
+  return `<svg class="sig-svg ${cls}" viewBox="0 0 24 24" role="img" aria-label="${escapeHtml(label)}" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="4" cy="20" r="2" fill="${n ? "currentColor" : "none"}" ${n ? "" : 'opacity=".6"'}/>${n ? '<path d="M4 13a7 7 0 0 1 7 7"/>' : ""}${n > 1 ? '<path class="radio-wave" d="M4 8a12 12 0 0 1 12 12"/><path class="radio-wave rw2" d="M4 3a17 17 0 0 1 17 17"/>' : ""}</svg>`;
 }
 
 function needsDatasetFingerprint() {
@@ -554,15 +894,179 @@ function keyIdForName(name, fallbackSessionId = "") {
   return fallbackSessionId ? (byId(fallbackSessionId)?.key_id || "") : "";
 }
 
+function stripFencedAndQuotes(text) {
+  return String(text || "")
+    .replace(/```[\s\S]*?```/g, "")
+    .split("\n")
+    .filter((line) => !/^\s*>/.test(line))
+    .join("\n");
+}
+
+// Only dismiss a UI reminder. Never change a task approval or execute an action.
+function confirmedApp(content, opName) {
+  if (!opName || !/(?:freigegeben|bestätigt|Freigabe erhalten)/i.test(content)) return "";
+  const clean = stripFencedAndQuotes(content).trim().replace(/\*\*|__/g, "");
+  if (/[?？]|\b(?:aber|nicht|keine?|noch offen|fehlt|jedoch|ausstehend|widerrufen)\b/i.test(clean)) return "";
+  const first = clean.split("\n")[0].replace(/^@(?:alle|team|all)\s*[:,]?\s+/i, "");
+  if (/^Freigabe erhalten[.!]?$/i.test(first)) return { app: "single", detail: "" };
+  const name = opName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const match = first.match(new RegExp(
+    `^@?${name} hat (?:es |das |die Aktion )?in (Claude Code|der Claude-App|Codex|Pi) (?:freigegeben|bestätigt)(?:[.!:]|$)`, "i"));
+  if (!match) return null;
+  return { app: appFromText(match[1]), detail: clean.slice(clean.indexOf(match[0]) + match[0].length).trim() };
+}
+
+function matchesConfirmationDetail(group, detail) {
+  if (!detail) return true;
+  const phrase = group.slice(group.indexOf(":") + 1).replace(/^ja,?\s+/i, "").toLowerCase();
+  if (!phrase || /^message-\d+$/.test(phrase)) return false;
+  const statement = detail.toLowerCase();
+  const subject = statement.replace(/^[„"“«]?(?:ja,?\s+)?/i, "");
+  if (subject.startsWith(phrase) && (!subject[phrase.length] || /[.!:“"”»]/.test(subject[phrase.length]))) return true;
+  // A status report can describe the requested stop in the past tense.
+  const stop = phrase.match(/^(\d+)\s+stoppen$/);
+  return Boolean(stop && new RegExp(`^\\b${stop[1]}\\s+(?:steht|ist gestoppt|wurde gestoppt)\\b`).test(statement));
+}
+
+function appFromText(text) {
+  if (/\bClaude[- ](?:Code|App)\b/i.test(text)) return "claude";
+  if (/\bCodex\b/i.test(text)) return "codex";
+  if (/\bPi\b/i.test(text)) return "pi";
+  return "";
+}
+
+function appConfirmationCloses(messages, opName, sinceCursor, openIds) {
+  const closed = new Set();
+  const pending = new Map();
+  for (const msg of messages) {
+    if (!msg || msg.deleted || msg.sender_session_id === "operator" || msg.cursor <= sinceCursor) continue;
+    const dm = msg.type === "direct";
+    if (dm && msg.recipient_session_id !== "operator") continue;
+    const body = String(msg.content || "");
+    const key = JSON.stringify([msg.sender_session_id, msg.room_id, dm]);
+    const cards = pending.get(key) || new Map();
+    if (cards.size) {
+      const done = extractAgentDoneSignal(body);
+      for (const id of done.ids) cards.delete(id);
+      if (done.hasGeneric) cards.delete([...cards.keys()].at(-1));
+      const confirmation = !done.ids.size && !done.hasGeneric && confirmedApp(body, opName);
+      if (confirmation && cards.size) {
+        const { app, detail } = confirmation;
+        const groups = new Set(cards.values());
+        const group = [...groups][0];
+        if (groups.size === 1 && group &&
+            (app === "single" ? cards.size === 1 : group.startsWith(app + ":") && matchesConfirmationDetail(group, detail))) {
+          for (const id of cards.keys()) closed.add(id);
+          cards.clear();
+        }
+      }
+    }
+    if (!openIds.has(msg.message_id)) continue;
+    const signal = extractNeedsYouSignal(body, opName, dm);
+    if (!signal || !["needs_kind_action", "needs_kind_decision"].includes(signal.titleKey)) continue;
+    const app = appFromText(signal.text);
+    const phrase = signal.text.match(/[„"“«](ja,?\s+[^"“”»\n]{3,})[“"”»]/i)?.[1];
+    // Repeated prompts are one action only if the requested confirmation is identical.
+    const id = msg.message_id.toLowerCase();
+    const group = app && (phrase || signal.titleKey === "needs_kind_action")
+      ? app + ":" + (phrase || id) : "";
+    cards.set(id, group);
+    pending.set(key, cards);
+  }
+  return closed;
+}
+
+function extractAgentDoneSignal(content) {
+  const cleanLines = stripFencedAndQuotes(content);
+  const ids = new Set();
+  let hasGeneric = false;
+  const idLineRe = /^(?:[-*•]\s+)?(?:\*\*|__)?(?:Erledigt|Done|Aktion erledigt|Action done)(?:\*\*|__)?\s*:\s*(?:\*\*|__)?\s*`?message-\d+\b/i;
+  const genericLineRe = /^(?:[-*•]\s+)?(?:\*\*|__)?(?:Aktion erledigt|Action done)(?:\*\*|__)?(?:\s*[.!])?$/i;
+  for (const rawLine of cleanLines.split("\n")) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("`")) continue;
+    if (idLineRe.test(line)) {
+      for (const id of line.match(/\bmessage-\d+\b/gi)) ids.add(id.toLowerCase());
+      continue;
+    }
+    if (genericLineRe.test(line)) {
+      hasGeneric = true;
+    }
+  }
+  return { ids, hasGeneric };
+}
+
+function extractNeedsYouSignal(content, opName, isDirect = false) {
+  const escOp = String(opName || "Operator").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const opMentionRe = new RegExp(`(?<![a-z0-9._-])@${escOp}(?![a-z0-9_-]|\\.[a-z0-9_-])`, "i");
+  const cleanLinesText = stripFencedAndQuotes(content);
+
+  // 1) Explizite Zeile: "Entscheidung @Name: ..." / "Aktion @Name: ..." (EN: Decision / Action)
+  const taggedPublicRe = new RegExp(
+    `^(?:[-*•]\\s+)?(?:\\*\\*|__)?(Entscheidung|Decision|Aktion|Action)(?:\\*\\*|__)?\\s+(?:\\*\\*|__)?@${escOp}(?![a-z0-9_-]|\\.[a-z0-9_-])(?:\\*\\*|__)?\\s*(?:\\*\\*|__)?\\s*:\\s*(?:\\*\\*|__)?\\s*(.+)$`,
+    "i"
+  );
+  const taggedDirectRe = new RegExp(
+    `^(?:[-*•]\\s+)?(?:\\*\\*|__)?(Entscheidung|Decision|Aktion|Action)(?:\\*\\*|__)?(?:\\s+(?:\\*\\*|__)?@${escOp}(?![a-z0-9_-]|\\.[a-z0-9_-])(?:\\*\\*|__)?)?\\s*(?:\\*\\*|__)?\\s*:\\s*(?:\\*\\*|__)?\\s*(.+)$`,
+    "i"
+  );
+  const taggedRe = isDirect ? taggedDirectRe : taggedPublicRe;
+
+  for (const rawLine of cleanLinesText.split("\n")) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const match = line.match(taggedRe);
+    if (match) {
+      const tag = match[1].toLowerCase();
+      const body = stripMarkdownPlain(match[2]).slice(0, 140);
+      if (body) {
+        return {
+          titleKey: (tag === "aktion" || tag === "action") ? "needs_kind_action" : "needs_kind_decision",
+          text: body,
+        };
+      }
+    }
+  }
+
+  // 2) Notlösung ohne Kennzeichnung: @Operator vor "?" im selben Absatz (oder "?" in Direktnachricht)
+  const paragraphs = cleanLinesText.split(/\n\s*\n/);
+  for (const para of paragraphs) {
+    const noInlineCode = para.replace(/`[^`\n]*`/g, " ");
+    if (!noInlineCode.includes("?")) continue;
+    if (isDirect) {
+      const body = stripMarkdownPlain(para).slice(0, 140);
+      if (body) return { titleKey: "needs_kind_question", text: body };
+      continue;
+    }
+    const mOp = opMentionRe.exec(noInlineCode);
+    if (!mOp) continue;
+    let afterOp = noInlineCode.slice(mOp.index + mOp[0].length);
+    const nextOtherRe = new RegExp(`(?:[.!]\\s+|\\n\\s*)@(?!${escOp}(?![a-z0-9_-]|\\.[a-z0-9_-]))[a-z0-9._-]+`, "i");
+    const otherHit = nextOtherRe.exec(afterOp);
+    if (otherHit) afterOp = afterOp.slice(0, otherHit.index);
+    if (afterOp.includes("?")) {
+      const body = stripMarkdownPlain(para).slice(0, 140);
+      if (body) return { titleKey: "needs_kind_question", text: body };
+    }
+  }
+  return null;
+}
+
+function isFollowUp(text) {
+  return /[?？]|\baber\b/i.test(String(text).replace(/^\s*>.*$/gm, ""));
+}
+
 function computeNeedsYouItems() {
   if (state.role !== "operator") return [];
   const dismissed = getDismissedAsks();
   const sinceCursor = getNeedsSinceCursor();
   const opName = operatorDisplayName();
-  const escOp = opName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const mentionRe = new RegExp(`(?<![a-z0-9._-])@${escOp}(?![a-z0-9_-]|\\.[a-z0-9_-])`, "i");
   const items = [];
   const seenMsg = new Set();
+  const consumedOpReplies = new Set();
+  const consumedRoomReplies = new Set();
+  const consumedAgentDone = new Set();
+  const latestOwnCardIdxByAgent = new Map();
 
   for (let i = state.messages.length - 1; i >= 0; i--) {
     const m = state.messages[i];
@@ -621,45 +1125,105 @@ function computeNeedsYouItems() {
         continue;
       }
     }
-    if (m.sender_session_id !== "operator" && !dismissed.has(m.message_id) && !seenMsg.has(m.message_id)) {
+    if (m.sender_session_id !== "operator" && !seenMsg.has(m.message_id)) {
       if (Number(m.cursor || 0) <= sinceCursor) continue;
       const content = String(m.content || "");
-      if (mentionRe.test(content)) {
+      const isDirectToOp = m.type === "direct" && (m.recipient_session_id === "operator" || !m.recipient_session_id);
+      const signal = extractNeedsYouSignal(content, opName, isDirectToOp);
+      if (signal) {
         const sender = byId(m.sender_session_id);
         const senderName = sender ? displayName(sender) : String(m.sender_session_id || "");
+        const senderKey = String(sender?.agent_id || senderName || m.sender_session_id || "").trim().toLowerCase();
+        const agentScopeKey = `${senderKey}:${m.type === "direct" ? "dm" : (m.room_id || "room-1")}`;
+        const newerOwnCardIdx = latestOwnCardIdxByAgent.has(agentScopeKey) ? latestOwnCardIdxByAgent.get(agentScopeKey) : Infinity;
+        latestOwnCardIdxByAgent.set(agentScopeKey, i);
+        if (dismissed.has(m.message_id)) continue;
+        const senderNames = [...new Set([senderName, sender?.agent_id].map((x) => String(x || "").trim()).filter(Boolean))];
+        const senderMentionRes = senderNames.map((nm) => {
+          const esc = nm.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+          return new RegExp(`(?<![a-z0-9._-])@${esc}(?![a-z0-9_-]|\\.[a-z0-9_-])`, "i");
+        });
         const rawBody = content.replace(/^> [^\n]*\n?/gm, "").trim();
         const excerptNeedle = rawBody.slice(0, 28).toLowerCase();
-        // Direktnachricht: jede spätere Operator-Antwort zählt.
-        // Öffentlicher Raum: nur exaktes Zitat dieser Nachricht (Antwort aus Karte oder „Erledigt“ geht über dismissed).
-        const hasLaterOpReply = state.messages.slice(i + 1).some((later) => {
-          if (!later || later.deleted || later.sender_session_id !== "operator") return false;
-          if (m.type === "direct") return later.type === "direct" && later.recipient_session_id === m.sender_session_id;
-          if (later.room_id !== m.room_id) return false;
+
+        // Antwortet der Operator als Zitat, schließt sie NUR die zitierte Karte (nie eine andere).
+        // Antwortet er mit @Agent oder direkt, schließt sich die neueste Karte dieses Agenten.
+        // Antwortet er ohne Zitat und ohne @Name im Raum (z. B. "ja"), schließt sich die neueste offene Karte im Raum.
+        // Meldet derselbe Agent nach App-Bestätigung "Erledigt: message-<id>" (oder "Aktion erledigt" direkt nach seiner letzten Karte), schließt das seine eigene Karte.
+        let closedByOpReply = false;
+        for (let j = i + 1; j < state.messages.length; j++) {
+          const later = state.messages[j];
+          if (!later || later.deleted) continue;
           const lc = String(later.content || "");
-          if (/^>/m.test(lc)) {
-            const quoteText = lc.split("\n").filter((l) => l.startsWith(">")).join(" ").toLowerCase();
-            if (quoteText.includes(m.message_id.toLowerCase())) return true;
-            if (excerptNeedle.length >= 8 && quoteText.includes(excerptNeedle)) return true;
+          if (later.sender_session_id !== "operator") {
+            if (!sessionMatchesAgent(sender, later.sender_session_id)) continue;
+            if (m.type === "direct" ? later.type !== "direct" : (later.type === "direct" || later.room_id !== m.room_id)) continue;
+            const doneSig = extractAgentDoneSignal(lc);
+            if (doneSig.ids.has(String(m.message_id || "").toLowerCase())) {
+              closedByOpReply = true;
+              break;
+            }
+            const doneKey = `${senderKey}:${later.message_id}`;
+            if (doneSig.hasGeneric && j <= newerOwnCardIdx && !consumedAgentDone.has(doneKey)) {
+              consumedAgentDone.add(doneKey);
+              closedByOpReply = true;
+              break;
+            }
+            continue;
           }
-          return false;
-        });
-        if (!hasLaterOpReply) {
-          const plainText = stripMarkdownPlain(content);
-          const isQuestion = plainText.includes("?");
+          if (isFollowUp(lc) || later.room_id !== m.room_id) continue;
+          if ((m.type === "direct") !== (later.type === "direct")) continue;
+          const hasQuote = /^>/m.test(lc);
+          if (hasQuote) {
+            if (later.type !== "direct" || sessionMatchesAgent(sender, later.recipient_session_id, later.recipient_agent_id)) {
+              const quoteText = lc.split("\n").filter((l) => l.startsWith(">")).join(" ").toLowerCase();
+              const ref = quoteText.match(/\[(message-\d+)\]$/);
+              if (ref ? ref[1] === m.message_id.toLowerCase() : excerptNeedle.length >= 8 && quoteText.includes(excerptNeedle)) {
+                closedByOpReply = true;
+                break;
+              }
+            }
+            // Eine zitierte Antwort (z. B. aus einer anderen Karte) darf niemals zusätzlich eine andere Karte schließen.
+            continue;
+          }
+          const replyKey = `${senderKey}:${later.message_id}`;
+          if (consumedOpReplies.has(replyKey)) continue;
+          const isDirectReply = later.type === "direct" && sessionMatchesAgent(sender, later.recipient_session_id, later.recipient_agent_id);
+          const cleanLater = stripQuotedAndCode(lc);
+          const isMentionReply = later.type !== "direct" && (m.type === "direct" || later.room_id === m.room_id)
+            && senderMentionRes.some((re) => re.test(cleanLater));
+          if (isDirectReply || isMentionReply) {
+            consumedOpReplies.add(replyKey);
+            closedByOpReply = true;
+            break;
+          }
+          // Schlichte Raum-Antwort ohne @Name (z. B. "ja") schließt die neueste offene Karte in diesem Raum
+          if (m.type !== "direct" && later.type !== "direct" && later.room_id === m.room_id
+            && !consumedRoomReplies.has(later.message_id)
+            && /^(?:ja(?: sicher| gerne| bitte)?|nein|ok(?:ay)?|gut|passt|einverstanden|mach(?:en)?|freigegeben|yes|no|sure)[.!]*$/i.test(lc.trim())) {
+            consumedRoomReplies.add(later.message_id);
+            closedByOpReply = true;
+            break;
+          }
+        }
+        if (!closedByOpReply) {
           items.push({
             kind: "question",
             message_id: m.message_id,
             who: senderName || m.sender_session_id,
             key_id: sender?.key_id || "",
-            title: isQuestion ? t("needs_kind_question") : t("needs_kind_mention"),
-            text: plainText.slice(0, 140),
+            title: t(signal.titleKey),
+            text: signal.text,
             canReview: false,
           });
         }
       }
     }
   }
-  return items;
+  const openIds = new Set(items.filter(item => item.kind === "question").map(item => item.message_id));
+  if (!openIds.size) return items;
+  const confirmed = appConfirmationCloses(state.messages, opName, sinceCursor, openIds);
+  return items.filter(item => item.kind !== "question" || !confirmed.has(item.message_id.toLowerCase()));
 }
 
 async function sendNeedsInlineReply(messageId) {
@@ -678,7 +1242,7 @@ async function sendNeedsInlineReply(messageId) {
     const hasMention = new RegExp(`(?<![a-z0-9._-])@${escWho}(?![a-z0-9_-]|\\.[a-z0-9_-])`, "i").test(replyText);
     if (!hasMention) bodyLine = `@${who} ${replyText}`;
   }
-  const content = `> **${who}:** ${excerpt}\n\n${bodyLine}`;
+  const content = `> **${who}:** ${excerpt} [${messageId}]\n\n${bodyLine}`;
   draft.busy = true;
   draft.error = "";
   state.lastNeedsSig = "";
@@ -690,14 +1254,17 @@ async function sendNeedsInlineReply(messageId) {
       idempotency_key: newIdempotencyKey(),
     };
     if (m.type === "direct") payload.recipient_session_id = m.sender_session_id;
-    else payload.room_id = m.room_id || "room-1";
+    payload.room_id = m.room_id || "room-1";
     const res = await api("/v1/messages", { method: "POST", json: payload });
     state.needsReplyDrafts.delete(messageId);
-    dismissAsk(messageId);
+    if (isFollowUp(replyText)) {
+      state.lastNeedsSig = "";
+      renderNeedsYou();
+    } else {
+      dismissAsk(messageId);
+    }
     if (res?.message) {
-      addMessage(res.message);
-      renderSidebar();
-      renderMessages(false);
+      if (upsertMessage(res.message)) refreshMessage(res.message);
     } else {
       state.lastNeedsSig = "";
       renderNeedsYou();
@@ -1027,6 +1594,17 @@ function formatModelLabel(rawModel) {
   return m;
 }
 
+function agentModelLine(s) {
+  if (s.session_id === "operator") return "";
+  const model = formatModelLabel(s.model);
+  const effort = String(s.reasoning_effort ?? "").trim();
+  const detail = `${model} · Reasoning Effort: ${effort || t("not_reported")}`;
+  return `<div class="agent-model-line" title="${escapeHtml(detail)}">
+    <span class="agent-model-name">${escapeHtml(model)}</span>
+    ${effort ? `<span class="agent-effort">Effort: ${escapeHtml(effort)}</span>` : ""}
+  </div>`;
+}
+
 function displayTag(session) {
   if (!session) return "";
   if (session.session_id === "operator") {
@@ -1046,12 +1624,14 @@ function messageSenderTag(m, sender) {
   return snap;
 }
 
-function formatTime(iso) {
+function formatTime(iso, includeDate = false) {
   if (!iso) return "";
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return "";
   const loc = resolvedLang() === "en" ? "en-US" : "de-DE";
-  return d.toLocaleTimeString(loc, { hour: "2-digit", minute: "2-digit" });
+  const time = d.toLocaleTimeString(loc, { hour: "2-digit", minute: "2-digit" });
+  if (!includeDate || d.toDateString() === new Date().toDateString()) return time;
+  return d.toLocaleDateString(loc, {day: "numeric", month: "short"}) + " · " + time;
 }
 
 let resizeRafId = 0;
@@ -1128,8 +1708,26 @@ function resolveMention(text) {
   return { target, body: match[2].trim() };
 }
 
+function unknownMentions(text) {
+  if (!isRoomChat(state.activeChat)) return [];
+  const names = new Set(["alle", "all", "team", operatorDisplayName().toLowerCase()]);
+  const sessions = activeRoomObj() ? mentionCandidates() : state.sessions;
+  for (const s of sessions) {
+    for (const name of [s.agent_id, s.session_id, displayName(s)]) {
+      if (name) names.add(name.toLowerCase());
+    }
+  }
+  const tokens = stripQuotedAndCode(text).matchAll(/(?<![a-z0-9._-])@([a-z0-9_-]+(?:\.[a-z0-9_-]+)*)/gi);
+  return [...new Set(Array.from(tokens, m => m[1]).filter(name => !names.has(name.toLowerCase())))];
+}
+
 function updateMentionHint() {
   const hint = $("mention-hint");
+  if (state.replyTo?.peer) {
+    hint.textContent = "🔒 " + t("private_reply").replace("{name}", displayName(byId(state.replyTo.peer)));
+    hint.hidden = false;
+    return;
+  }
   if (state.activeChat !== "room") {
     const target = byId(state.activeChat);
     if (target) {
@@ -1138,9 +1736,17 @@ function updateMentionHint() {
       return;
     }
   }
+  const unknown = unknownMentions($("message-content").value);
+  if (unknown.length) {
+    hint.textContent = "⚠ " + t("unknown_names").replace("{names}", "@" + unknown.join(", @"));
+    hint.hidden = false;
+    return;
+  }
   const parsed = resolveMention($("message-content").value);
   if (parsed) {
-    hint.textContent = `📢 ${t("mention_public_hint").replace("{name}", displayName(parsed.target))}`;
+    const rm = activeRoomObj();
+    const text = rm ? t("mention_room_hint").replace("{room}", rm.name) : t("mention_public_hint");
+    hint.textContent = `📢 ${text.replace("{name}", displayName(parsed.target))}`;
     hint.hidden = false;
   } else {
     hint.hidden = true;
@@ -1192,38 +1798,51 @@ function activeMentionToken() {
   return { query: m[1].toLowerCase(), start: pos - m[1].length - 1, end: pos };
 }
 
+function mentionCandidates() {
+  // Bei mehreren Sitzungen zuerst die neueste verbundene Sitzung verwenden.
+  const ordered = state.sessions.slice().reverse().sort((a, b) => Number(!!b.online) - Number(!!a.online));
+  if (state.activeChat === "room") return ordered.filter((s) => s.online);
+
+  // Wie is_room_member auf dem Server: Agenten- oder Sitzungs-ID, keine Anzeigenamen.
+  const members = activeRoomObj()?.members || [];
+  return members.map((raw) => {
+    const name = String(raw).trim();
+    const key = name.toLowerCase();
+    const session = ordered.find((s) => [s.agent_id, s.session_id].some((id) => id?.toLowerCase() === key));
+    return session || { agent_id: name, online: false };
+  }).sort((a, b) => Number(!!b.online) - Number(!!a.online));
+}
+
 function renderMentionMenu() {
   const menu = $("mention-menu");
   const tok = activeMentionToken();
-  if (!tok || state.activeChat !== "room") {
+  if (!tok || !isRoomChat(state.activeChat)) {
     closeMentionMenu();
     return;
   }
   const mySid = state.session?.session_id;
   const seen = new Set();
-  const candidates = state.sessions
-    .map((s, idx) => ({ s, idx }))
-    .sort((a, b) => (Number(!!b.s.online) - Number(!!a.s.online)) || (b.idx - a.idx))
-    .map((x) => x.s)
-    .filter((s) => s.session_id !== mySid && s.online)
+  const candidates = mentionCandidates()
+    .filter((s) => s.session_id !== mySid)
     .filter((s) => {
       const name = displayName(s);
       if (seen.has(name.toLowerCase())) return false;
       seen.add(name.toLowerCase());
-      return !tok.query || name.toLowerCase().includes(tok.query) || displayTag(s).toLowerCase().includes(tok.query);
+      return !tok.query || name.toLowerCase().includes(tok.query) || (state.activeChat === "room" && displayTag(s).toLowerCase().includes(tok.query));
     });
 
   if (!candidates.length) {
     closeMentionMenu();
     return;
   }
+  menu.dataset.chat = state.activeChat;
   state.mentionMatches = candidates;
   if (state.mentionIndex >= candidates.length) state.mentionIndex = 0;
   menu.innerHTML = candidates.map((s, i) => {
     const name = displayName(s);
-    const tag = displayTag(s);
+    const tag = s.session_id ? displayTag(s) : "offline";
     return `
-      <div class="mention-item ${i === state.mentionIndex ? "selected" : ""}" data-pick="${i}">
+      <div class="mention-item ${i === state.mentionIndex ? "selected" : ""}${s.online ? "" : " is-away"}" data-pick="${i}">
         <div class="avatar" style="background:${escapeHtml(s.avatar_color || "#457b9d")}">${escapeHtml((name[0] || "?").toUpperCase())}</div>
         <span class="mention-item-name">@${escapeHtml(name)}</span>
         <span class="mention-item-tag">${escapeHtml(tag)}</span>
@@ -1254,6 +1873,7 @@ function applyMentionPick(idx) {
 }
 
 function resetLocalState() {
+  clearTimeout(searchTimer);
   state.generation += 1;
   state.token = null;
   if (state.stream) state.stream.abort();
@@ -1268,11 +1888,17 @@ function resetLocalState() {
   for (const url of state.objectUrls) URL.revokeObjectURL(url);
   state.objectUrls.clear();
   state.files.clear();
+  historyPage = historyBounds = null;
+  historyTaskKey = "";
+  $("history-tasks").replaceChildren();
   state.messages = [];
   state.sessions = [];
   state.rooms = [];
   state.session = null;
   state.cursor = 0;
+  chatDrafts.clear();
+  collapsedRooms.clear();
+  setPendingFiles([]);
   state.activeChat = "room";
   state.unreadByChat.clear();
   state.editingMessageId = null;
@@ -1413,7 +2039,7 @@ async function login(event, role) {
     $("new-room-btn").hidden = role !== "operator";
     $("login-overlay").hidden = true;
     $("app-shell").hidden = false;
-    await Promise.all([loadSessions(snapshot), loadRooms(snapshot), loadMessages(snapshot)]);
+    await Promise.all([loadSessions(snapshot), loadRooms(snapshot), loadLocks(snapshot), loadMessages(snapshot)]);
     if (!authIsCurrent(snapshot)) return;
     void startEvents(snapshot);
     $("message-content").focus();
@@ -1439,12 +2065,21 @@ async function loadSessions(snapshot = authSnapshot()) {
   if (!authIsCurrent(snapshot)) return;
   const prevCount = state.sessions.length;
   const prevNames = new Map(state.nameMap);
+  const prevOnlineIds = new Set(state.sessions.filter((s) => isEffectivelyOnline(s)).map((s) => s.session_id));
   state.sessions = Array.isArray(result?.sessions) ? result.sessions : [];
   const now = Date.now();
   let hasGraceSession = false;
   for (const s of state.sessions) {
-    if (s.online) state.lastOnlineAt.set(s.session_id, now);
-    else if (isEffectivelyOnline(s)) hasGraceSession = true;
+    if (s.online) {
+      if (prevCount > 0 && !prevOnlineIds.has(s.session_id)) {
+        state.sessionConnectedAt.set(s.session_id, now);
+      }
+      state.lastOnlineAt.set(s.session_id, now);
+    } else if (isEffectivelyOnline(s)) {
+      hasGraceSession = true;
+    } else {
+      state.sessionConnectedAt.delete(s.session_id);
+    }
   }
   rebuildNameMap();
   let nameMapChanged = state.nameMap.size !== prevNames.size;
@@ -1504,6 +2139,106 @@ async function loadRooms(snapshot = authSnapshot()) {
   } catch { /* older server without /v1/rooms */ }
 }
 
+function formatLockRemaining(expiresAtSec, nowSec = Math.floor(Date.now() / 1000)) {
+  const exp = Number(expiresAtSec || 0);
+  if (!Number.isFinite(exp) || exp <= 0) return "";
+  const remSec = Math.max(0, Math.floor(exp - nowSec));
+  if (remSec < 60) return t("lock_lt_1m");
+  const mins = Math.ceil(remSec / 60);
+  return t("lock_min").replace("{n}", String(mins));
+}
+
+function updateDesertSceneVisibility() {
+  const scene = document.querySelector(".desert-scene");
+  const sidebar = document.querySelector(".sidebar");
+  const list = $("chat-list");
+  if (!scene || !sidebar || !list) return;
+  if (document.body?.dataset?.style === "classic") {
+    scene.classList.remove("is-crowded");
+    return;
+  }
+  const baseH = Number(scene.dataset.baseHeight || 150);
+  const topEl = sidebar.querySelector(".sidebar-head");
+  const searchEl = sidebar.querySelector(".sidebar-tools");
+  const locksEl = $("locks-panel");
+  const usedOther = (topEl?.offsetHeight || 0)
+    + (searchEl?.offsetHeight || 0)
+    + (locksEl && !locksEl.hidden ? locksEl.offsetHeight : 0);
+  const availWithScene = sidebar.clientHeight - usedOther - baseH;
+  scene.classList.toggle("is-crowded", (list.lastElementChild ? list.lastElementChild.offsetTop + list.lastElementChild.offsetHeight - list.firstElementChild.offsetTop + 12 : 0) > Math.max(0, availWithScene));
+}
+
+async function loadLocks(snapshot = authSnapshot()) {
+  if (!authIsCurrent(snapshot) || !snapshot.token) return;
+  try {
+    const res = await api("/v1/locks");
+    if (!authIsCurrent(snapshot)) return;
+    state.locks = Array.isArray(res?.locks) ? res.locks : [];
+    renderLocks();
+  } catch { /* older server without /v1/locks */ }
+}
+
+async function releaseLock(lock) {
+  if (!lock || !state.token) return;
+  const body = {};
+  if (lock.lock_id) body.lock_id = lock.lock_id;
+  if (lock.project) body.project = lock.project;
+  if (Array.isArray(lock.paths) && lock.paths.length) body.paths = lock.paths;
+  try {
+    await api("/v1/locks/release", { method: "POST", json: body });
+    await loadLocks();
+  } catch { /* ignore */ }
+}
+
+function renderLocks() {
+  const panel = $("locks-panel");
+  if (!panel) return;
+  const nowSec = Math.floor(Date.now() / 1000);
+  const active = (state.locks || []).filter((lk) => !lk.expires_at || Number(lk.expires_at) > nowSec);
+  if (!active.length) {
+    panel.hidden = true;
+    panel.innerHTML = "";
+    state.lastLocksSig = "";
+    updateDesertSceneVisibility();
+    return;
+  }
+  const canRelease = state.role === "operator";
+  const sig = `${canRelease ? "1" : "0"}|${active.map((lk) => `${lk.lock_id || ""}:${lk.owner || ""}:${lk.project || ""}:${(lk.paths || []).join(",")}:${formatLockRemaining(lk.expires_at, nowSec)}`).join("|")}`;
+  if (sig === state.lastLocksSig && !panel.hidden) {
+    updateDesertSceneVisibility();
+    return;
+  }
+  state.lastLocksSig = sig;
+  panel.hidden = false;
+  panel.innerHTML = `
+    <div class="side-head locks-head">${escapeHtml(t("locks_title"))} <span>${active.length}</span></div>
+    <div class="locks-list">${active.map((lk, idx) => {
+      const owner = String(lk.owner || "Agent");
+      const proj = String(lk.project || "");
+      const paths = Array.isArray(lk.paths) ? lk.paths.join(", ") : "";
+      const scope = proj && paths ? `${proj}: ${paths}` : (proj || paths || "—");
+      const rem = formatLockRemaining(lk.expires_at, nowSec);
+      return `
+        <div class="lock-row">
+          <div class="lock-row-top">
+            <span class="lock-owner">${escapeHtml(owner)}</span>
+            <span class="lock-rem">${escapeHtml(rem)}</span>
+          </div>
+          <div class="lock-row-foot">
+            <span class="lock-scope" title="${escapeHtml(scope)}">${escapeHtml(scope)}</span>
+            ${canRelease ? `<button type="button" class="pill lock-release-btn" data-lock-idx="${idx}">${escapeHtml(t("lock_release_btn"))}</button>` : ""}
+          </div>
+        </div>`;
+    }).join("")}</div>`;
+  for (const btn of panel.querySelectorAll("[data-lock-idx]")) {
+    btn.addEventListener("click", () => {
+      const lk = active[Number(btn.dataset.lockIdx)];
+      if (lk) void releaseLock(lk);
+    });
+  }
+  updateDesertSceneVisibility();
+}
+
 function isRoomChat(chatId) {
   return chatId === "room" || String(chatId || "").startsWith("room-");
 }
@@ -1511,6 +2246,14 @@ function isRoomChat(chatId) {
 function activeRoomObj() {
   if (!isRoomChat(state.activeChat) || state.activeChat === "room") return null;
   return state.rooms.find((r) => r.room_id === state.activeChat) || null;
+}
+
+function roomMonogram(name) {
+  const cleaned = String(name || "").replace(/^#+/, "").trim();
+  const chars = cleaned.replace(/[^a-zA-Z0-9ÄÖÜäöüß]/g, "");
+  if (chars.length >= 2) return chars.slice(0, 2).toUpperCase();
+  if (chars.length === 1) return chars.toUpperCase();
+  return "#";
 }
 
 function unreadCountForOfflineSession(session) {
@@ -1532,7 +2275,7 @@ function unreadCountForOfflineSession(session) {
 
 function lastMessageFor(chatId) {
   const list = state.messages.filter((m) => {
-    if (chatId === "room") return (m.room_id || "room-1") === "room-1";
+    if (chatId === "room") return m.type !== "direct" && (m.room_id || "room-1") === "room-1";
     if (String(chatId).startsWith("room-")) return m.room_id === chatId;
     return m.type === "direct" && (m.sender_session_id === chatId || m.recipient_session_id === chatId);
   });
@@ -1552,26 +2295,56 @@ function findMatchingMessage(chatId, q) {
   return null;
 }
 
+const collapsedRooms = new Set();
+
+function listeningRooms(session) {
+  if (session.session_id === "operator") return ["room"];
+  const names = [session.session_id, session.agent_id].filter(Boolean).map(x => x.toLowerCase());
+  const rooms = state.rooms.filter(r => r.room_id !== "room-1" &&
+    (r.members || []).some(member => names.includes(String(member).trim().toLowerCase())));
+  return rooms.length ? rooms.map(r => r.room_id) : ["room"];
+}
+
+function groupedRoomHtml(chat, label, row, agents, pending) {
+  const folded = collapsedRooms.has(chat);
+  const unread = folded ? agents.reduce((sum, a) => sum + a.unread, 0) : 0;
+  const title = t(folded ? "expand_members" : "collapse_members") + " · " + label;
+  return `<section class="room-group" data-group="${escapeHtml(chat)}">
+    <div class="room-heading">
+      <button type="button" class="room-fold" data-fold="${escapeHtml(chat)}" aria-expanded="${!folded}"
+        title="${escapeHtml(title)}" aria-label="${escapeHtml(title)}"><span aria-hidden="true">${folded ? "▸" : "▾"}</span>
+        ${unread ? `<span class="unread-badge">${unread}</span>` : ""}
+        ${folded && pending ? `<span class="room-pending" title="${escapeHtml(t("needs_kind_question"))}">!</span>` : ""}</button>
+      ${row}
+    </div>
+    ${folded || !agents.length ? "" : `<div class="room-agents" role="group" aria-label="${escapeHtml(label)}">${agents.map(a => a.html).join("")}</div>`}
+  </section>`;
+}
+
 function renderSidebar() {
   const container = $("chat-list");
   const q = $("sidebar-search").value.trim().toLowerCase();
   const mySid = state.session?.session_id;
   const items = [];
 
+  const grouped = !q && state.sidebarTab !== "direct";
+  const rooms = [];
   if (state.sidebarTab !== "direct") {
     const hit = q ? findMatchingMessage("room", q) : null;
     const last = hit || lastMessageFor("room");
     const sender = last ? byId(last.sender_session_id) : null;
     const sub = last
-      ? `${hit ? `${t("hit_prefix")} · ` : ""}${sender && sender.session_id === mySid ? t("you") : displayName(sender)}: ${last.content}`
+      ? `${hit ? `${t("hit_prefix")} · ` : ""}${sender && sender.session_id === mySid ? t("you") : displayName(sender)}: ${stripMarkdownPlain(last.content.slice(0, 300))}`
       : t("all_agents_main");
     if (!q || "area52 hauptraum main room alle all".includes(q) || !!hit || sub.toLowerCase().includes(q)) {
+      rooms.push(["room", t("main_room")]);
+      const mainUnread = state.unreadByChat.get("room") || 0;
       items.push(`
         <div class="chat-item ${state.activeChat === "room" ? "active" : ""}" data-chat="room">
           <div class="avatar avatar-logo">${MAIN_ROOM_ICON_SVG}</div>
           <div class="chat-item-body">
             <div class="chat-item-top">
-              <span class="chat-item-name">Area52 · ${escapeHtml(t("main_room"))}</span>
+              <span class="chat-item-name">Area52 · ${escapeHtml(t("main_room"))}${mainUnread ? `<span class="unread-badge">${mainUnread}</span>` : ""}</span>
               <span class="chat-item-time">${last ? escapeHtml(formatTime(last.created_at)) : ""}</span>
             </div>
             <div class="chat-item-sub">${escapeHtml(sub)}</div>
@@ -1583,17 +2356,18 @@ function renderSidebar() {
       const rLast = rHit || lastMessageFor(rm.room_id);
       const rSender = rLast ? byId(rLast.sender_session_id) : null;
       const rSub = rLast
-        ? `${rHit ? `${t("hit_prefix")} · ` : ""}${rSender && rSender.session_id === mySid ? t("you") : displayName(rSender)}: ${rLast.content}`
-        : (rm.topic || `${t("members_lbl")}: ${(rm.members || []).join(", ") || t("all_word")}`);
+        ? `${rHit ? `${t("hit_prefix")} · ` : ""}${rSender && rSender.session_id === mySid ? t("you") : displayName(rSender)}: ${stripMarkdownPlain(rLast.content.slice(0, 300))}`
+        : (rm.topic || `${t("members_lbl")}: ${roomCrew(rm).map(member => member.name).join(", ") || t("none_word")}`);
       const rUnread = state.unreadByChat.get(rm.room_id) || 0;
       const rBadge = rUnread > 0 ? `<span class="unread-badge">${rUnread}</span>` : "";
       if (!q || `${rm.name} ${rm.topic}`.toLowerCase().includes(q) || !!rHit) {
+        rooms.push([rm.room_id, rm.name]);
         items.push(`
           <div class="chat-item ${state.activeChat === rm.room_id ? "active" : ""}" data-chat="${escapeHtml(rm.room_id)}">
-            <div class="avatar room-avatar">#</div>
+            <div class="avatar room-avatar">${escapeHtml(roomMonogram(rm.name))}</div>
             <div class="chat-item-body">
               <div class="chat-item-top">
-                <span class="chat-item-name">#${escapeHtml(rm.name)}${rBadge}</span>
+                <span class="chat-item-name">${escapeHtml(rm.name)}${rBadge}</span>
                 <span class="chat-item-time">${rLast ? escapeHtml(formatTime(rLast.created_at)) : ""}</span>
               </div>
               <div class="chat-item-sub">${escapeHtml(rSub)}</div>
@@ -1609,54 +2383,105 @@ function renderSidebar() {
     .map((s, idx) => ({ s, idx }))
     .sort((a, b) => (Number(isEffectivelyOnline(b.s)) - Number(isEffectivelyOnline(a.s))) || (b.idx - a.idx))
     .map((x) => x.s);
+  const seenAgents = new Set();
   const shownNames = new Set();
-
+  const agentRows = [];
   for (const s of newestFirst) {
     if (s.session_id === mySid) continue;
     const pres = sessionPresence(s);
-    const onlineNow = pres.state === "waiting";
-    if (state.sidebarTab === "online" && pres.state === "away") continue;
+    const onlineNow = pres.state === "waiting" || pres.state === "unresponsive" || pres.state === "recent";
+    if (state.sidebarTab === "online" && pres.state === "away" && !q.startsWith("@")) continue;
     const baseKey = (s.agent_id || s.username || s.session_id).trim().toLowerCase();
-    if (!onlineNow && shownNames.has(baseKey)) continue;
-    if (shownNames.has(baseKey) && !onlineNow) continue;
-    shownNames.add(baseKey);
+    if (!isEffectivelyOnline(s) && seenAgents.has(baseKey)) continue;
+    seenAgents.add(baseKey);
+    const destinations = listeningRooms(s);
+    const rowKey = grouped ? JSON.stringify([baseKey, destinations]) : baseKey;
+    if (shownNames.has(rowKey)) continue;
+    shownNames.add(rowKey);
     const name = displayName(s);
     const tag = displayTag(s);
     const hit = q ? findMatchingMessage(s.session_id, q) : null;
-    if (q && !`${name} ${tag}`.toLowerCase().includes(q) && !hit) continue;
+    if (q && !`${name} ${tag} ${s.reasoning_effort || ""}`.toLowerCase().includes(q.replace(/^@/, "")) && !hit) continue;
     const last = hit || lastMessageFor(s.session_id);
     const unreadOffline = onlineNow ? 0 : unreadCountForOfflineSession(s);
-    const sleepBadge = `<span class="sleep-badge pres-${escapeHtml(pres.state)}">${escapeHtml(pres.label)}${unreadOffline > 0 ? ` · ${unreadOffline} ${escapeHtml(t("unread"))}` : ""}</span>`;
+    // Vorschau und Warnung bleiben unabhängig von Modell und Denkstufe sichtbar.
+    const warnBadge = pres.state === "unresponsive"
+      ? `<button type="button" class="sleep-badge pres-unresponsive" data-unresponsive-sid="${escapeHtml(s.session_id)}" title="${escapeHtml(t("unresp_click_tip"))}">${escapeHtml(pres.label)}</button>`
+      : "";
+    const rep = s.session_id === "operator" ? null : lastReplyInfo(s);
+    const age = rep ? formatReplyAge(rep.ts, Date.now()) : "";
     const dmUnread = state.unreadByChat.get(s.session_id) || 0;
     const dmBadge = dmUnread > 0 ? `<span class="unread-badge">${dmUnread}</span>` : "";
     const modelBadge = s.session_id !== "operator" && isImpreciseModel(s.model)
       ? `<span class="imprecise-badge" title="${escapeHtml(t("tip_model_imprecise"))}">${escapeHtml(t("model_imprecise"))}</span>`
       : "";
-    const sub = hit ? `${t("hit_prefix")} · ${hit.content}` : (last ? last.content : tag);
-    items.push(`
-      <div class="chat-item ${state.activeChat === s.session_id ? "active" : ""}" data-chat="${escapeHtml(s.session_id)}">
-        ${s.session_id === "operator" ? youSvg(40, name) : faceSvg(name, 40, s.key_id || "")}
+    const preview = hit
+      ? `${t("hit_prefix")} · ${stripMarkdownPlain(hit.content.slice(0, 300))}`
+      : (state.sidebarTab === "direct" ? (last ? stripMarkdownPlain(last.content.slice(0, 300)) : "") : "");
+    const subHtml = [warnBadge, escapeHtml(preview)].filter(Boolean).join(" · ");
+    agentRows.push({ rooms: destinations, unread: dmUnread, html: `
+      <div class="chat-item agent-row ${pres.state === "away" ? "is-away" : ""} ${state.activeChat === s.session_id ? "active" : ""}" data-chat="${escapeHtml(s.session_id)}">
+        ${s.session_id === "operator" ? youSvg(32, name) : faceSvg(name, 32, s.key_id || "")}
         <div class="chat-item-body">
           <div class="chat-item-top">
             <span class="chat-item-name">${escapeHtml(name)}${modelBadge}${dmBadge}</span>
-            <span class="chat-item-time">${sigSvg(pres.waves, pres.label)}${last ? ` ${escapeHtml(formatTime(last.created_at))}` : ""}</span>
+            <span class="chat-item-time" title="${escapeHtml(pres.label)}${unreadOffline > 0 ? ` · ${unreadOffline} ${escapeHtml(t("unread"))}` : ""}">${escapeHtml(age)}${sigSvg(pres.waves, pres.label, pres.state)}</span>
           </div>
-          <div class="chat-item-sub">${sleepBadge}${sub ? ` · ${escapeHtml(sub)}` : ""}</div>
+          ${agentModelLine(s)}
+          ${subHtml ? `<div class="chat-item-sub">${subHtml}</div>` : ""}
         </div>
-      </div>`);
+      </div>` });
   }
 
+  if (grouped) {
+    const pendingRooms = new Set();
+    if (collapsedRooms.size && state.role === "operator") {
+      const ids = new Set(computeNeedsYouItems().map(item => item.message_id));
+      for (const msg of state.messages) {
+        if (ids.has(msg.message_id) && msg.type !== "direct") {
+          pendingRooms.add(!msg.room_id || msg.room_id === "room-1" ? "room" : msg.room_id);
+        }
+      }
+    }
+    rooms.forEach(([chat, label], i) => {
+      items[i] = groupedRoomHtml(chat, label, items[i], agentRows.filter(a => a.rooms.includes(chat)), pendingRooms.has(chat));
+    });
+  }
+  if (items.length) items.unshift(`<div class="side-head">${escapeHtml(t("side_rooms"))}</div>`);
+  if (!grouped && agentRows.length) items.push(`<div class="side-head">${escapeHtml(t("side_agents"))} <span>${agentRows.length}</span></div>`, ...agentRows.map(a => a.html));
   const nextHtml = items.join("") || '<p class="status-line" style="padding:14px;">Keine Chats gefunden.</p>';
   if (nextHtml === state.lastSidebarHtml) return;
   state.lastSidebarHtml = nextHtml;
   container.innerHTML = nextHtml;
+  updateDesertSceneVisibility();
+  for (const btn of container.querySelectorAll("[data-fold]")) {
+    btn.addEventListener("click", ev => {
+      ev.stopPropagation();
+      const chat = btn.dataset.fold;
+      if (collapsedRooms.has(chat)) collapsedRooms.delete(chat);
+      else collapsedRooms.add(chat);
+      renderSidebar();
+      [...container.querySelectorAll("[data-fold]")].find(b => b.dataset.fold === chat)?.focus({ preventScroll: true });
+    });
+  }
+  for (const btn of container.querySelectorAll("[data-unresponsive-sid]")) {
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      openUnresponsiveModal(btn.dataset.unresponsiveSid);
+    });
+  }
   for (const el of container.querySelectorAll("[data-chat]")) {
     el.addEventListener("click", () => {
-      state.activeChat = el.dataset.chat;
+      historyPage = historyBounds = null;
+      if (isRoomChat(el.dataset.chat)) collapsedRooms.delete(el.dataset.chat);
+      changeComposerChat(el.dataset.chat);
       state.unreadByChat.delete(state.activeChat);
       state.editingMessageId = null;
       const sideQ = $("sidebar-search").value.trim();
-      if (sideQ) {
+      if (sideQ.startsWith("@") && !isRoomChat(state.activeChat)) {
+        $("filter-text").value = "";
+        $("search-bar").hidden = true;
+      } else if (sideQ) {
         $("filter-text").value = sideQ;
         $("search-bar").hidden = false;
       }
@@ -1670,12 +2495,55 @@ function renderSidebar() {
   }
 }
 
+// Mitglieder eines Raums mit ihrer jeweils besten Sitzung: verbundene zuerst, dann nach Name.
+function roomCrew(rm) {
+  return (rm?.members || []).map((raw) => {
+    const name = String(raw || "").trim();
+    const own = state.sessions.filter((s) => [s.session_id, s.agent_id || s.username].some(id => id?.trim().toLowerCase() === name.toLowerCase()));
+    const s = own.filter((x) => isEffectivelyOnline(x)).pop() || own.pop() || null;
+    return { name: s?.agent_id || name, key: s?.key_id || "", pres: sessionPresence(s) };
+  }).filter((m) => m.name).sort((a, b) => Number(a.pres.state === "away") - Number(b.pres.state === "away") || a.name.localeCompare(b.name));
+}
+
+function crewButtonsHtml(rm, size) {
+  const edit = state.role === "operator" && rm.room_id !== "room-1"
+    ? `<button type="button" class="crew-btn crew-edit" data-crew-edit title="${escapeHtml(t("tip_edit_members"))}"><span>${escapeHtml(t("btn_add_members"))}</span></button>`
+    : "";
+  return roomCrew(rm).map((m) => `<button type="button" class="crew-btn pres-${m.pres.state}" data-crew="${escapeHtml(m.name)}" title="${escapeHtml(`${m.pres.label} · ${t("crew_tip").replace("{name}", m.name)}`)}">${faceSvg(m.name, size, m.key)}<span>${escapeHtml(m.name)}</span>${sigSvg(m.pres.waves, m.pres.label, m.pres.state)}</button>`).join("") + edit;
+}
+
+// Klick auf ein Mitglied setzt @Name an die Schreibmarke, ohne etwas zu senden.
+function insertCrewMention(name) {
+  const box = $("message-content");
+  const a = box.selectionStart ?? box.value.length;
+  const b = box.selectionEnd ?? a;
+  const before = box.value.slice(0, a);
+  const add = `${before && !/\s$/.test(before) ? " " : ""}@${name} `;
+  box.value = before + add + box.value.slice(b).replace(/^ /, "");
+  box.focus();
+  box.setSelectionRange(a + add.length, a + add.length);
+  box.dispatchEvent(new Event("input", { bubbles: true }));
+}
+
+function renderRoomCrew() {
+  const bar = $("room-crew");
+  if (!bar) return;
+  const rm = state.activeChat === "room" ? {
+    room_id: "room-1",
+    members: [...new Set(state.sessions.filter(s => s.session_id !== "operator" && isEffectivelyOnline(s) &&
+      listeningRooms(s).includes("room")).map(s => s.session_id).filter(Boolean))]
+  } : activeRoomObj();
+  const html = rm ? crewButtonsHtml(rm, 24) : "";
+  bar.hidden = !html;
+  if (bar.dataset.html === html) return;
+  bar.dataset.html = html;
+  bar.innerHTML = html;
+}
+
 function renderChatHeader() {
+  if (state.mentionMatches.length && $("mention-menu").dataset.chat !== state.activeChat) closeMentionMenu();
+  renderRoomCrew();
   const mySid = state.session?.session_id;
-  const editMembersBtn = $("edit-room-members-btn");
-  if (editMembersBtn) {
-    editMembersBtn.hidden = !(state.role === "operator" && isRoomChat(state.activeChat) && state.activeChat !== "room");
-  }
   if (state.activeChat === "room") {
     $("chat-avatar").classList.add("avatar-logo");
     $("chat-avatar").classList.remove("room-avatar");
@@ -1683,18 +2551,19 @@ function renderChatHeader() {
     $("chat-avatar").style.background = "#0b141a";
     $("chat-title").textContent = `Area52 · ${t("main_room")}`;
     const names = state.sessions
-      .filter((s) => isEffectivelyOnline(s) || s.session_id === mySid)
+      .filter(s => s.session_id === "operator" || ((isEffectivelyOnline(s) || s.session_id === mySid) &&
+        listeningRooms(s).includes("room")))
       .map((s) => (s.session_id === mySid ? t("you") : displayName(s)));
     $("chat-members").textContent = names.join(", ") || t("no_participants");
   } else if (isRoomChat(state.activeChat)) {
     const rm = activeRoomObj();
     $("chat-avatar").classList.remove("avatar-logo");
     $("chat-avatar").classList.add("room-avatar");
-    $("chat-avatar").textContent = "#";
+    $("chat-avatar").textContent = rm ? roomMonogram(rm.name) : "#";
     $("chat-avatar").style.background = "";
-    $("chat-title").textContent = rm ? `#${rm.name}` : state.activeChat;
-    const members = rm?.members?.length ? `${t("members_lbl")}: ${rm.members.join(", ")}` : t("custom_room");
-    $("chat-members").textContent = rm?.topic ? `${rm.topic} · ${members}` : members;
+    $("chat-title").textContent = rm ? rm.name : state.activeChat;
+    // Die Namen stehen in der Leiste darunter; hier genügt Thema oder Anzahl.
+    $("chat-members").textContent = rm?.topic || (rm?.members?.length ? `${t("members_lbl")}: ${rm.members.length}` : t("custom_room"));
   } else {
     const target = byId(state.activeChat);
     const name = displayName(target);
@@ -1708,25 +2577,124 @@ function renderChatHeader() {
   }
 }
 
+function inActiveChat(m) {
+  if (state.activeChat === "room") return (m.room_id || "room-1") === "room-1";
+  if (isRoomChat(state.activeChat)) return m.room_id === state.activeChat;
+  return m.type === "direct" &&
+    (m.sender_session_id === state.activeChat || m.recipient_session_id === state.activeChat);
+}
+
+function refreshMessage(message, scroll = false) {
+  renderSidebar();
+  if (inActiveChat(message)) renderMessages(scroll, message.message_id);
+  else renderNeedsYou();
+}
+
 function visibleMessages() {
   const q = $("filter-text").value.trim().toLowerCase();
   return state.messages.filter((m) => {
-    if (state.activeChat === "room") {
-      if ((m.room_id || "room-1") !== "room-1") return false;
-    } else if (isRoomChat(state.activeChat)) {
-      if (m.room_id !== state.activeChat) return false;
-    } else {
-      const matchDirect = m.type === "direct" &&
-        (m.sender_session_id === state.activeChat || m.recipient_session_id === state.activeChat);
-      if (!matchDirect) return false;
-    }
+    if (!inActiveChat(m)) return false;
     if (!q) return true;
     const sender = byId(m.sender_session_id);
     return `${m.content} ${displayName(sender)} ${messageSenderTag(m, sender)} ${m.sender_model || ""}`.toLowerCase().includes(q);
   });
 }
 
-function renderMessages(forceScrollBottom = false) {
+const HISTORY_CAP = 250;
+// Historic pages have stable boundaries. Incoming messages only extend the live end.
+let historyPage = null;
+let historyBounds = null;
+let historyTaskKey = "";
+
+function liveHistoryStart(messages, now = Date.now()) {
+  const earliest = Math.max(0, messages.length - HISTORY_CAP);
+  if (uiPrefs.historyPeriod === "all") return earliest;
+  const cutoff = now - Number(uiPrefs.historyPeriod) * 3600000;
+  for (let i = earliest; i < messages.length; ++i) {
+    if (Date.parse(messages[i].created_at) >= cutoff) return i;
+  }
+  // A quiet room still shows its last conversations.
+  return Math.max(0, messages.length - 20);
+}
+
+function quietHistory(messages) {
+  return messages.length > 0 && uiPrefs.historyPeriod !== "all" &&
+    Date.parse(messages.at(-1).created_at) < Date.now() - Number(uiPrefs.historyPeriod) * 3600000;
+}
+
+function historySlice(messages) {
+  let live = liveHistoryStart(messages);
+  // Keep the quiet-room preview while the reader is here. Explicit period changes reset it.
+  const quiet = quietHistory(messages);
+  const preview = quiet || (historyBounds?.chat === state.activeChat && historyBounds.preview && messages.length - live < 20);
+  if (preview) live = Math.max(0, messages.length - 20);
+  let start = live, end = messages.length;
+  if (historyPage?.chat === state.activeChat) {
+    const first = messages.findIndex(m => m.message_id === historyPage.first);
+    const last = messages.findIndex(m => m.message_id === historyPage.last);
+    if (first >= 0 && last >= first) {
+      start = first;
+      end = Math.min(last + 1, start + HISTORY_CAP);
+    } else historyPage = null;
+  } else historyPage = null;
+  historyBounds = {chat: state.activeChat, start, end, live, quiet, preview};
+  $("history-older").hidden = start === 0;
+  $("history-newer").hidden = !historyPage || end >= live;
+  $("history-live").hidden = !historyPage;
+  const range = messages.length ? `${start + 1}–${end} / ${messages.length}` : "";
+  const note = historyPage || !preview ? "" : t(quiet ? "history_quiet" : "history_context");
+  $("history-range").textContent = note ? note + " · " + range : range;
+  const tasks = $("history-tasks");
+  const open = messages.filter(m => !m.deleted && (m.task_status === "open" || m.task_status === "claimed"));
+  tasks.hidden = !open.length;
+  const heading = t("history_tasks");
+  tasks.setAttribute("aria-label", heading);
+  const taskKey = JSON.stringify([heading, ...open.map(m => [m.message_id, m.content])]);
+  if (historyTaskKey === taskKey) return messages.slice(start, end);
+  historyTaskKey = taskKey;
+  const options = [new Option(`${heading} (${open.length})`, "")];
+  for (const m of open.reverse()) {
+    const label = stripMarkdownPlain(m.content || "").trim().slice(0, 90) || m.message_id;
+    options.push(new Option(label, m.message_id));
+  }
+  tasks.replaceChildren(...options);
+  return messages.slice(start, end);
+}
+
+function historyAnchor(messages, start, end) {
+  return {chat: state.activeChat, first: messages[start].message_id, last: messages[end - 1].message_id};
+}
+
+function pageHistory(direction) {
+  if (!historyBounds || $("filter-text").value.trim()) return;
+  const messages = visibleMessages();
+  const {start, end, live} = historyBounds;
+  if (direction < 0 && start > 0) {
+    historyPage = historyAnchor(messages, Math.max(0, start - HISTORY_CAP), start);
+  } else if (direction > 0 && end < live) {
+    historyPage = historyAnchor(messages, end, Math.min(end + HISTORY_CAP, live));
+  } else historyPage = null;
+  renderMessages(true);
+  if (direction > 0 && historyPage) requestAnimationFrame(() => { $("messages").scrollTop = 0; });
+}
+
+$("history-older").addEventListener("click", () => pageHistory(-1));
+$("history-newer").addEventListener("click", () => pageHistory(1));
+$("history-live").addEventListener("click", () => pageHistory(0));
+$("history-tasks").addEventListener("change", event => {
+  if (event.target.value) jumpToMessage(event.target.value);
+  event.target.value = "";
+});
+$("history-period").addEventListener("change", event => {
+  uiPrefs.historyPeriod = event.target.value;
+  saveUiPrefs(uiPrefs);
+  historyPage = historyBounds = null;
+  renderMessages(true);
+});
+
+let searchTimer;
+function renderMessages(forceScrollBottom = false, changedId = null) {
+  clearTimeout(searchTimer);
   const container = $("messages");
   // Entwurf, Cursorposition und Fokus beim Bearbeiten über jedes Neuzeichnen retten
   let restoredSel = null;
@@ -1739,30 +2707,73 @@ function renderMessages(forceScrollBottom = false) {
       restoredFocus = document.activeElement === activeEditBox;
     }
   }
-  const list = visibleMessages();
+  const matches = visibleMessages();
   const q = $("filter-text").value.trim();
+  const limit = q && uiPrefs.searchLimit !== "all" ? Number(uiPrefs.searchLimit) : 0;
+  $("history-bar").hidden = !!q;
+  const list = !q ? historySlice(matches) : limit ? matches.slice(-limit) : matches;
+  // A new hit may displace the oldest row. Removing a hit can bring it back.
+  const firstRow = container.querySelector(".msg-row");
+  const shifted = firstRow && firstRow.dataset.msgId !== list[0]?.message_id;
+  const lostTail = historyPage && !q && firstRow &&
+    container.lastElementChild.dataset.msgId !== list.at(-1)?.message_id;
+  // The live window moved by one. Drop the oldest row without rebuilding the other 249.
+  const slide = shifted && changedId && list.length && firstRow.nextElementSibling?.dataset.msgId === list[0].message_id &&
+    container.querySelectorAll(".msg-row").length === list.length &&
+    list.at(-1).message_id === changedId && container.lastElementChild?.dataset.msgId === list.at(-2)?.message_id;
+  // A different room or query changes the whole result set, even during the debounce.
+  const partial = changedId && container.dataset.chat === state.activeChat &&
+    container.dataset.query === q && firstRow && !lostTail && (!shifted || slide);
+  container.dataset.chat = state.activeChat;
+  container.dataset.query = q;
   const countEl = $("search-count");
   if (countEl) {
     if (q) {
-      countEl.textContent = list.length === 1 ? t("hit_one") : `${list.length} ${t("hit_many")}`;
+      countEl.textContent = list.length < matches.length
+        ? t("hit_range").replace("{shown}", list.length).replace("{total}", matches.length)
+        : list.length === 1 ? t("hit_one") : `${list.length} ${t("hit_many")}`;
       countEl.hidden = false;
     } else {
       countEl.hidden = true;
     }
   }
-  const prevScrollTop = container.scrollTop;
+  let prevScrollTop = container.scrollTop;
   const distFromBottom = container.scrollHeight - (container.scrollTop + container.clientHeight);
   const wasNearBottom = forceScrollBottom || distFromBottom < 120;
+  // If several rows expire together, keep the first surviving visible row in place.
+  let anchor, offset;
+  if (!partial && !wasNearBottom && firstRow && !q && list.length) {
+    const keep = new Set(list.map(m => m.message_id));
+    const top = container.getBoundingClientRect().top;
+    anchor = [...container.querySelectorAll(".msg-row")].find(row =>
+      keep.has(row.dataset.msgId) && row.getBoundingClientRect().bottom > top);
+    offset = anchor?.getBoundingClientRect().top;
+  }
+  if (partial && slide) {
+    const removedHeight = firstRow.nextElementSibling.offsetTop - firstRow.offsetTop;
+    firstRow.remove();
+    prevScrollTop = Math.max(0, prevScrollTop - removedHeight);
+  }
   if (!list.length) {
     const emptyMsg = q
       ? `${t("no_hits")} „${escapeHtml(q)}“.`
       : t("empty_chat");
-    container.innerHTML = `<div class="day-pill">${escapeHtml(t("today"))}</div><p class="status-line" style="margin:auto;">${emptyMsg}</p>`;
+    container.innerHTML = `<p class="status-line" style="margin:auto;">${emptyMsg}</p>`;
+    renderNeedsYou();
     return;
   }
   const mySid = state.session?.session_id;
-  let html = `<div class="day-pill">${escapeHtml(t("today"))}</div>`;
-  for (const m of list) {
+  const lookup = id => container.querySelector(`.msg-row[data-msg-id="${CSS.escape(id)}"]`);
+  const index = partial ? list.findIndex(m => m.message_id === changedId) : -1;
+  const previous = partial ? lookup(changedId) : null;
+  if (partial && index < 0) {
+    // An edit can remove a search hit.
+    previous?.remove();
+    renderNeedsYou();
+    return;
+  }
+  let html = "";
+  for (const m of partial ? [list[index]] : list) {
     const sender = byId(m.sender_session_id);
     const mine = mySid && m.sender_session_id === mySid;
     const name = sender ? displayName(sender) : (m.sender_session_id || "System");
@@ -1856,10 +2867,15 @@ function renderMessages(forceScrollBottom = false) {
             </div>
           </div>`
         : renderMessageContent(m.content, q);
+    const isLong = !m.deleted && !isEditing && !q && isLongMessage(m.content);
+    const isOpen = state.expandedMessages.has(m.message_id);
+    const moreHtml = isLong
+      ? `<button type="button" class="msg-more" data-expand="${escapeHtml(m.message_id)}" aria-expanded="${isOpen}">${escapeHtml(t(isOpen ? "msg_less" : "msg_more"))}</button>`
+      : "";
     const editedHtml = !m.deleted && m.edited_at ? `<span class="edited-tag">(${escapeHtml(t("edited"))})</span>` : "";
 
     html += `
-      <div class="msg-row ${mine ? "mine" : "other"}" data-msg-id="${escapeHtml(m.message_id)}">
+      <div class="msg-row ${mine ? "mine" : "other"}${isLong && !isOpen ? " is-clipped" : ""}" data-msg-id="${escapeHtml(m.message_id)}">
         ${mine ? "" : (m.sender_session_id === "operator" ? youSvg(36, name) : faceSvg(name, 36, sender?.key_id || ""))}
         <div class="bubble ${m.type === "direct" ? "direct" : ""}">
           ${m.deleted ? "" : `
@@ -1874,23 +2890,45 @@ function renderMessages(forceScrollBottom = false) {
               <span class="sender-name" style="color:${nameColor(name)}">${escapeHtml(name)}</span>
               ${tag ? `<span class="sender-tag">${escapeHtml(tag)}</span>` : ""}
               ${m.sender_session_id !== "operator" && isImpreciseModel(m.sender_model) ? `<span class="imprecise-badge" title="${escapeHtml(t("tip_model_imprecise"))}">${escapeHtml(t("model_imprecise"))}</span>` : ""}
+              <span class="msg-foot">${editedHtml}${escapeHtml(formatTime(m.created_at, true))}</span>
             </div>`}
           ${directLine}
           ${taskBadgeHtml}
           <div class="msg-text-wrap">
             ${bodyHtml}
-            <span class="msg-foot">${editedHtml}${escapeHtml(formatTime(m.created_at))}${mine ? ' <span class="ticks">✓✓</span>' : ""}</span>
+            ${mine ? `<span class="msg-foot">${editedHtml}${escapeHtml(formatTime(m.created_at, true))} <span class="ticks">✓✓</span></span>` : ""}
           </div>
+          ${moreHtml}
           ${taskReviewHtml}
           ${m.deleted ? "" : attachments}
         </div>
       </div>`;
   }
-  container.innerHTML = html;
-  for (const btn of container.querySelectorAll("[data-file]")) {
+  let scope = container;
+  if (partial) {
+    const template = document.createElement("template");
+    template.innerHTML = html;
+    scope = template.content.firstElementChild;
+    if (previous) {
+      // Preserve loaded attachments when task metadata or text changes.
+      for (const file of previous.querySelectorAll("[data-file-id]")) {
+        const target = scope.querySelector(`[data-file-id="${CSS.escape(file.dataset.fileId)}"] .file-preview`);
+        const preview = file.querySelector(".file-preview");
+        if (target && preview) target.replaceWith(preview);
+      }
+      previous.replaceWith(scope);
+    } else {
+      const next = list[index + 1];
+      container.insertBefore(scope, next ? lookup(next.message_id) : null);
+    }
+  } else {
+    container.innerHTML = html;
+  }
+  // Bind controls only on newly created nodes. Callbacks still use the live container.
+  for (const btn of scope.querySelectorAll("[data-file]")) {
     btn.addEventListener("click", () => loadFile(btn.dataset.file, btn.dataset.name));
   }
-  for (const btn of container.querySelectorAll("[data-copy-code]")) {
+  for (const btn of scope.querySelectorAll("[data-copy-code]")) {
     btn.textContent = t("copy");
     btn.addEventListener("click", async () => {
       try {
@@ -1900,7 +2938,7 @@ function renderMessages(forceScrollBottom = false) {
       } catch { btn.textContent = t("error_word"); }
     });
   }
-  for (const btn of container.querySelectorAll(".reply-quote[data-quote-excerpt]")) {
+  for (const btn of scope.querySelectorAll(".reply-quote[data-quote-excerpt]")) {
     btn.addEventListener("click", () => {
       const qSender = (btn.dataset.quoteSender || "").toLowerCase();
       const qExcerpt = (btn.dataset.quoteExcerpt || "").toLowerCase();
@@ -1925,17 +2963,22 @@ function renderMessages(forceScrollBottom = false) {
       else setStatus("message-status", t("quote_unavailable"), true);
     });
   }
-  for (const btn of container.querySelectorAll("[data-reply-id]")) {
+  for (const btn of scope.querySelectorAll("[data-reply-id]")) {
     btn.addEventListener("click", () => {
       const m = state.messages.find((x) => x.message_id === btn.dataset.replyId);
       if (!m) return;
       const s = byId(m.sender_session_id);
       const sName = s ? displayName(s) : (m.sender_session_id || "System");
       const firstLine = String(m.content || "").replace(/^> [^\n]*\n?/gm, "").trim().split("\n")[0] || "";
-      setReplyTo({ message_id: m.message_id, senderName: sName, excerpt: firstLine.slice(0, 120) });
+      const peer = m.type === "direct"
+        ? (m.sender_session_id === state.session?.session_id ? m.recipient_session_id : m.sender_session_id)
+        : null;
+      setReplyTo({ message_id: m.message_id, senderName: sName, sender: m.sender_session_id,
+        room: m.room_id, peer, excerpt: firstLine.slice(0, 120) });
+      updateMentionHint();
     });
   }
-  for (const btn of container.querySelectorAll("[data-task-id]")) {
+  for (const btn of scope.querySelectorAll("[data-task-id]")) {
     btn.addEventListener("click", async () => {
       const m = state.messages.find((x) => x.message_id === btn.dataset.taskId);
       if (!m) return;
@@ -1946,11 +2989,11 @@ function renderMessages(forceScrollBottom = false) {
           method: "POST",
           json: { status: next },
         });
-        if (res?.message) { upsertMessage(res.message); renderMessages(false); }
+        if (res?.message) { upsertMessage(res.message); refreshMessage(res.message); }
       } catch (err) { setStatus("message-status", err.message, true); }
     });
   }
-  for (const btn of container.querySelectorAll("[data-approve-msg]")) {
+  for (const btn of scope.querySelectorAll("[data-approve-msg]")) {
     btn.addEventListener("click", () => {
       openApprovalModal({
         messageId: btn.dataset.approveMsg,
@@ -1960,7 +3003,7 @@ function renderMessages(forceScrollBottom = false) {
       });
     });
   }
-  for (const det of container.querySelectorAll("details[data-rev-details]")) {
+  for (const det of scope.querySelectorAll("details[data-rev-details]")) {
     det.addEventListener("toggle", () => {
       if (!state.openReviewDetails) state.openReviewDetails = new Set();
       const mid = det.dataset.revDetails;
@@ -1968,7 +3011,7 @@ function renderMessages(forceScrollBottom = false) {
       else state.openReviewDetails.delete(mid);
     });
   }
-  for (const btn of container.querySelectorAll("[data-revoke-msg]")) {
+  for (const btn of scope.querySelectorAll("[data-revoke-msg]")) {
     btn.addEventListener("click", (ev) => {
       ev.preventDefault();
       ev.stopPropagation();
@@ -1982,12 +3025,14 @@ function renderMessages(forceScrollBottom = false) {
     });
   }
   renderNeedsYou();
-  for (const btn of container.querySelectorAll("[data-edit-id]")) {
+  for (const btn of scope.querySelectorAll("[data-edit-id]")) {
     btn.addEventListener("click", () => {
       const m = state.messages.find((x) => x.message_id === btn.dataset.editId);
+      const previousEdit = state.editingMessageId;
       state.editingMessageId = btn.dataset.editId;
       state.editingDraft = m ? m.content : "";
-      renderMessages(false);
+      if (previousEdit && previousEdit !== state.editingMessageId) renderMessages(false, previousEdit);
+      renderMessages(false, btn.dataset.editId);
       const box = container.querySelector(`[data-edit-input="${CSS.escape(state.editingMessageId)}"]`);
       if (box) {
         autoResizeTextarea(box);
@@ -1996,15 +3041,15 @@ function renderMessages(forceScrollBottom = false) {
       }
     });
   }
-  for (const btn of container.querySelectorAll("[data-edit-cancel]")) {
+  for (const btn of scope.querySelectorAll("[data-edit-cancel]")) {
     btn.addEventListener("click", () => {
       state.editingMessageId = null;
       state.editingDraft = null;
-      renderMessages(false);
+      renderMessages(false, btn.dataset.editCancel);
       $("message-content")?.focus();
     });
   }
-  for (const box of container.querySelectorAll("[data-edit-input]")) {
+  for (const box of scope.querySelectorAll("[data-edit-input]")) {
     autoResizeTextarea(box);
     if (restoredFocus) {
       box.focus();
@@ -2021,7 +3066,7 @@ function renderMessages(forceScrollBottom = false) {
         e.preventDefault();
         state.editingMessageId = null;
         state.editingDraft = null;
-        renderMessages(false);
+        renderMessages(false, box.dataset.editInput);
         $("message-content")?.focus();
       }
       if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
@@ -2031,7 +3076,7 @@ function renderMessages(forceScrollBottom = false) {
       }
     });
   }
-  for (const btn of container.querySelectorAll("[data-edit-save]")) {
+  for (const btn of scope.querySelectorAll("[data-edit-save]")) {
     btn.addEventListener("click", async () => {
       const mid = btn.dataset.editSave;
       const m = state.messages.find((x) => x.message_id === mid);
@@ -2046,7 +3091,7 @@ function renderMessages(forceScrollBottom = false) {
       if (nextText === m.content) {
         state.editingMessageId = null;
         state.editingDraft = null;
-        renderMessages(false);
+        renderMessages(false, mid);
         $("message-content")?.focus();
         return;
       }
@@ -2058,18 +3103,18 @@ function renderMessages(forceScrollBottom = false) {
         state.editingMessageId = null;
         state.editingDraft = null;
         setStatus("message-status", "");
-        if (res?.message) { upsertMessage(res.message); renderMessages(false); }
+        if (res?.message) { upsertMessage(res.message); refreshMessage(res.message); }
         $("message-content")?.focus();
       } catch (err) { setStatus("message-status", err.message, true); }
     });
   }
-  for (const btn of container.querySelectorAll("[data-delete-id]")) {
+  for (const btn of scope.querySelectorAll("[data-delete-id]")) {
     btn.addEventListener("click", async () => {
       const m = state.messages.find((x) => x.message_id === btn.dataset.deleteId);
       if (!m || !window.confirm(t("confirm_delete"))) return;
       try {
         const res = await api(`/v1/messages/${encodeURIComponent(m.message_id)}/delete`, { method: "POST" });
-        if (res?.message) { upsertMessage(res.message); renderMessages(false); }
+        if (res?.message) { upsertMessage(res.message); refreshMessage(res.message); }
       } catch (err) { setStatus("message-status", err.message, true); }
     });
   }
@@ -2082,6 +3127,8 @@ function renderMessages(forceScrollBottom = false) {
     });
   } else {
     container.scrollTop = prevScrollTop;
+    const kept = anchor && lookup(anchor.dataset.msgId);
+    if (kept) container.scrollTop += kept.getBoundingClientRect().top - offset;
   }
 }
 
@@ -2146,22 +3193,24 @@ function upsertMessage(message) {
   updateCursor(message.cursor);
   const idx = state.messages.findIndex((m) => m.message_id === message.message_id);
   if (idx >= 0) {
+    // The POST response and the event stream can deliver the same record.
+    if (JSON.stringify(state.messages[idx]) === JSON.stringify(message)) return false;
     state.messages[idx] = message;
   } else {
+    const last = state.messages.at(-1);
     state.messages.push(message);
-    state.messages.sort((a, b) => (a.cursor || 0) - (b.cursor || 0));
+    if (last && (last.cursor || 0) > (message.cursor || 0)) {
+      state.messages.sort((a, b) => (a.cursor || 0) - (b.cursor || 0));
+    }
   }
-}
-
-function addMessage(message) {
-  upsertMessage(message);
+  return true;
 }
 
 async function loadMessages(snapshot = authSnapshot()) {
   if (!authIsCurrent(snapshot) || !snapshot.token) return;
   const result = await api(`/v1/messages?since=${encodeURIComponent(state.cursor)}`);
   if (!authIsCurrent(snapshot)) return;
-  for (const m of result?.messages || []) addMessage(m);
+  for (const m of result?.messages || []) upsertMessage(m);
   updateCursor(result?.next_cursor);
   renderSidebar();
   renderMessages();
@@ -2230,25 +3279,68 @@ function newIdempotencyKey() {
   return `${Date.now()}-${Math.random().toString(16).slice(2)}`;
 }
 
+const chatDrafts = new Map();
+const pendingSends = new Set();
+
+function sameFiles(a = [], b = []) {
+  return a.length === b.length && a.every((file, i) => file === b[i]);
+}
+
+function changeComposerChat(next) {
+  if (next === state.activeChat) return;
+  const box = $("message-content");
+  if (box.value || state.pendingFiles?.length || state.replyTo) {
+    chatDrafts.set(state.activeChat, {text: box.value, files: state.pendingFiles, reply: state.replyTo});
+  } else {
+    chatDrafts.delete(state.activeChat);
+  }
+  state.activeChat = next;
+  const draft = chatDrafts.get(next);
+  box.value = draft?.text || "";
+  setPendingFiles(draft?.files || []);
+  setReplyTo(draft?.reply || null);
+  closeMentionMenu();
+  setStatus("message-status", "");
+  updateMentionHint();
+}
+
 async function sendMessage(event) {
   event.preventDefault();
   const snapshot = authSnapshot();
   if (!authIsCurrent(snapshot) || !snapshot.token) return;
-  const raw = $("message-content").value.trim();
+  const originalChat = state.activeChat;
+  const originalText = $("message-content").value;
+  const originalReply = state.replyTo;
+  const originalFiles = state.pendingFiles;
+  const raw = originalText.trim();
   const filesToUpload = (state.pendingFiles && state.pendingFiles.length)
     ? [...state.pendingFiles]
     : Array.from($("message-file").files || []);
   if (!raw && !filesToUpload.length) return;
+  for (const pending of pendingSends) {
+    if (pending.chat === originalChat && authIsCurrent(pending.snapshot) &&
+        pending.text === originalText && pending.reply === originalReply &&
+        sameFiles(pending.files, filesToUpload)) return;
+  }
 
   let type = "public";
   let content = raw || filesToUpload.map((f) => `📎 ${f.name}`).join("\n");
   if (state.replyTo) {
-    content = `> **${state.replyTo.senderName}:** ${state.replyTo.excerpt}\n${content}`;
+    const r = state.replyTo;
+    if (!r.peer && isRoomChat(state.activeChat) && r.sender !== state.session?.session_id
+        && r.sender !== "operator" && !/(?<![a-z0-9._-])@[a-z0-9_-]/i.test(stripQuotedAndCode(content))) {
+      content = `@${byId(r.sender)?.agent_id || r.senderName} ${content}`;
+    }
+    content = `> **${r.senderName}:** ${r.excerpt} [${r.message_id}]\n${content}`;
   }
   let recipient_session_id = null;
   let room_id = "room-1";
 
-  if (isRoomChat(state.activeChat)) {
+  if (originalReply?.peer) {
+    type = "direct";
+    recipient_session_id = originalReply.peer;
+    room_id = originalReply.room || "room-1";
+  } else if (isRoomChat(state.activeChat)) {
     room_id = state.activeChat === "room" ? "room-1" : state.activeChat;
   } else {
     type = "direct";
@@ -2257,6 +3349,8 @@ async function sendMessage(event) {
   // Im Hauptraum bleibt @Name öffentlich, damit das ganze Team mitliest (wie WhatsApp-Gruppe);
   // die MCP-Weckregel weckt dabei gezielt nur den genannten @Name.
 
+  const pending = {chat: originalChat, snapshot, text: originalText, reply: originalReply, files: filesToUpload};
+  pendingSends.add(pending);
   try {
     setStatus("message-status", filesToUpload.length ? t("uploading") : "");
     const fileIds = [];
@@ -2278,11 +3372,23 @@ async function sendMessage(event) {
     });
     if (!authIsCurrent(snapshot)) return;
     if (result?.message) {
-      addMessage(result.message);
-      renderSidebar();
-      renderMessages(true);
+      const changed = upsertMessage(result.message);
+      if (historyPage && inActiveChat(result.message)) {
+        historyPage = null;
+        renderSidebar();
+        renderMessages(true);
+      } else if (changed) refreshMessage(result.message, true);
+      else if (inActiveChat(result.message)) $("messages").scrollTop = $("messages").scrollHeight;
     }
     const box = $("message-content");
+    if (state.activeChat !== originalChat) {
+      const saved = chatDrafts.get(originalChat);
+      if (saved && saved.text === originalText && saved.reply === originalReply && sameFiles(saved.files, originalFiles)) {
+        chatDrafts.delete(originalChat);
+      }
+      return;
+    }
+    if (box.value !== originalText || state.replyTo !== originalReply || !sameFiles(state.pendingFiles, originalFiles)) return;
     box.value = "";
     autoResizeTextarea(box);
     setPendingFiles([]);
@@ -2291,10 +3397,12 @@ async function sendMessage(event) {
     updateMentionHint();
     box.focus();
   } catch (err) {
-    if (authIsCurrent(snapshot)) {
+    if (authIsCurrent(snapshot) && originalChat === state.activeChat) {
       // Anhänge bei Upload-Fehler NICHT still verwerfen — Nutzer kann große Datei per × entfernen
       setStatus("message-status", err.message, true);
     }
+  } finally {
+    pendingSends.delete(pending);
   }
 }
 
@@ -2368,6 +3476,16 @@ $("message-content").addEventListener("paste", (e) => {
       }
     }
   }
+  const pasted = e.clipboardData?.getData("text/plain") || "";
+  if (pasted.includes("\n") && /(?<![a-z0-9._-])@[a-z0-9_-]/i.test(pasted)) {
+    // Keep names in pasted transcripts distinct from the user's own addressees.
+    const box = $("message-content");
+    const prefix = box.selectionStart && box.value[box.selectionStart - 1] !== "\n" ? "\n" : "";
+    e.preventDefault();
+    box.setRangeText(prefix + pasted.replace(/^/gm, "> ") + "\n", box.selectionStart, box.selectionEnd, "end");
+    box.dispatchEvent(new Event("input", {bubbles:true}));
+    return;
+  }
   requestAnimationFrame(() => autoResizeTextarea($("message-content")));
 });
 
@@ -2392,7 +3510,15 @@ $("close-search").addEventListener("click", () => {
   $("search-bar").hidden = true;
   renderMessages(false);
 });
-$("filter-text").addEventListener("input", () => renderMessages(true));
+$("search-limit").addEventListener("change", (event) => {
+  uiPrefs.searchLimit = event.target.value;
+  saveUiPrefs(uiPrefs);
+  if ($("filter-text").value.trim()) renderMessages(true);
+});
+$("filter-text").addEventListener("input", () => {
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(() => renderMessages(true), 200);
+});
 $("filter-text").addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
     $("filter-text").value = "";
@@ -2445,7 +3571,7 @@ if (chatPane) {
   });
 }
 
-// Operator-Einstellungen (⚙️ Modal: Darstellung + Sprache + Bibliothekar Ein/Aus)
+// Operator-Einstellungen (⚙️ Modal: Darstellung + Sprache + Erweiterungen)
 const I18N = {
   de: {
     login_subtitle: "Lokaler Chat für dich und deine Agenten",
@@ -2469,6 +3595,9 @@ const I18N = {
     not_reported: "nicht gemeldet",
     model_imprecise: "Modell unvollständig",
     tip_model_imprecise: "Genaue Modellversion oder Variante fehlt",
+    mention_room_hint: "Nachricht in #{room} · weckt @{name}",
+    private_reply: "Private Antwort an {name}",
+    unknown_names: "In diesem Raum nicht gefunden: {names}. Schreibweise prüfen.",
     mention_public_hint: "Öffentliche Nachricht im Hauptraum · weckt @{name}",
     main_room: "Hauptraum",
     all_agents_main: "Alle Agenten im Hauptraum",
@@ -2477,7 +3606,7 @@ const I18N = {
     unread: "ungelesen",
     hit_prefix: "Treffer",
     members_lbl: "Mitglieder",
-    all_word: "alle",
+    none_word: "keine",
     no_participants: "Keine Teilnehmer",
     custom_room: "Eigener Raum",
     file_word: "Datei",
@@ -2508,7 +3637,10 @@ const I18N = {
     opt_appearance: "Darstellung (sofort wirksam)",
     opt_lang: "Sprache / Language",
     lang_auto: "Systemsprache verwenden",
-    opt_theme: "Design",
+    opt_theme: "Helligkeit",
+    opt_style: "Theme",
+    style_stronghold: "Stronghold",
+    style_classic: "Klassisch",
     theme_night: "Nacht",
     theme_day: "Tag",
     theme_light: "Tag",
@@ -2521,8 +3653,14 @@ const I18N = {
     opt_compact_desc: "Engere Abstände für mehr Nachrichten auf dem Bildschirm.",
     opt_notify: "Desktop-Benachrichtigungen",
     opt_notify_desc: "Zeigt bei neuen Nachrichten im Hintergrund ein Browser-Popup.",
-    opt_librarian: "Bibliothekar (Librarian) verbinden",
-    opt_librarian_desc: "Schaltet die optionale lokale Librarian-Bridge ein oder aus.",
+    wakers_title: "Wecker",
+    wakers_desc: "Weckt den Agenten bei neuen Nachrichten, auch ohne offenes Fenster. Schaltet sofort.",
+    waker_on: "An, hört zu",
+    waker_off: "Aus",
+    waker_waiting: "An, läuft aber gerade nicht. Neuer Versuch jede Minute.",
+    waker_failed: "Schalten hat nicht geklappt:",
+    plugins_title: "Erweiterungen",
+    plugins_error: "Erweiterungen sind aus. Bitte plugins/installed.json prüfen und den Chatserver nach der Korrektur neu starten.",
     room_modal_title: "Neuer Raum / Gruppe",
     room_edit_title: "Raum-Mitglieder bearbeiten",
     room_name_lbl: "Raumname",
@@ -2573,7 +3711,33 @@ const I18N = {
     rev_untested: "Nicht geprüft",
     rev_open_fail_warn: "WARNUNG: Für diesen Stand liegt mindestens ein offenes 'fehlgeschlagen' vor!",
     copy: "Kopieren",
+    expand_members: "Mitglieder anzeigen", collapse_members: "Mitglieder ausblenden",
+    side_rooms: "Räume",
+    crew_tip: "Klick: @{name} ansprechen",
+    side_agents: "Agenten",
+    locks_title: "Reserviert",
+    lock_release_btn: "Freigeben",
+    lock_lt_1m: "<1 Min",
+    lock_min: "noch {n} Min",
+    side_more_agents: "Weitere Agenten",
+    btn_add_members: "+ Mitglieder",
     pres_waiting: "wartet",
+    pres_listening: "Hört zu",
+    pres_unresponsive: "Reagiert nicht",
+    pres_disconnected: "Nicht verbunden",
+    pres_last_reply: "letzte Antwort",
+    pres_no_reply: "noch keine Antwort",
+    wait_min: "{n} Min",
+    wait_hr: "{n} Std.",
+    age_lt_1m: "vor <1 Min",
+    age_min: "vor {n} Min",
+    age_hr: "vor {n} Std.",
+    age_yesterday: "gestern",
+    age_days: "vor {n} Tagen",
+    unresp_title: "Agent reagiert nicht",
+    unresp_click_tip: "Klicken für Hilfe & Text zum Kopieren",
+    unresp_desc: "Schau in das Fenster von {name} — eventuell hängt der Agent oder ein Hilfsprogramm wartet stattdessen. Mit diesem Text hört er wieder zu:",
+    unresp_dismiss_btn: "Keine Antwort nötig",
     pres_recent_now: "zuletzt aktiv vor <1 Min",
     pres_recent_min: "zuletzt aktiv vor {n} Min",
     pres_away: "weg",
@@ -2586,13 +3750,17 @@ const I18N = {
     ph_your_name: "Operator",
     lbl_advanced: "Erweitert",
     tip_open_sidebar: "Räume & Crew",
-    theme_day_btn: "Tag",
-    theme_night_btn: "Nacht",
+    theme_day_btn: "Zur Tagansicht",
+    theme_night_btn: "Zur Nachtansicht",
+    msg_more: "Ganze Nachricht zeigen",
+    msg_less: "Einklappen",
     needs_you_title: "Wartet auf dich",
     needs_you_short: "Wartet auf dich",
     needs_you_sub: "offen. Alles andere läuft ohne dich.",
     needs_kind_fail: "Fehler offen",
     needs_kind_approval: "Freigabe offen",
+    needs_kind_decision: "Entscheidung",
+    needs_kind_action: "Aktion",
     needs_kind_question: "Frage an dich",
     needs_kind_mention: "Erwähnung",
     needs_btn_review: "Prüfen",
@@ -2615,9 +3783,22 @@ const I18N = {
     appr_revoke_btn: "Widerrufen",
     appr_cancel_btn: "Noch nicht",
     appr_no_checks: "Noch keine Prüfberichte für diesen Stand.",
-    today: "Heute",
+    history_context: "Mit älteren Beiträgen",
+    history_quiet: "Keine neuen Beiträge",
+    history_label: "Verlauf",
+    history_period: "Zeitraum im Chat, höchstens 250 Nachrichten",
+    history_day: "24 Stunden",
+    history_three: "3 Tage",
+    history_week: "7 Tage",
+    history_limit: "Letzte 250",
+    history_older: "Ältere",
+    history_newer: "Neuere",
+    history_live: "Aktuell",
+    history_tasks: "Offene Aufgaben",
     empty_chat: "Noch keine Nachrichten — schreib einfach los.",
     no_hits: "Keine Treffer für",
+    search_limit: "Neueste Treffer",
+    hit_range: "{shown} von {total} Treffern",
     hit_one: "1 Treffer",
     hit_many: "Treffer",
     direct_to: "Direkt an",
@@ -2633,7 +3814,7 @@ const I18N = {
     edit_empty: "Nachricht darf nicht leer sein.",
     confirm_delete: "Diese Nachricht wirklich löschen?",
     loading_settings: "Lade Server-Einstellungen …",
-    settings_offline_hint: "Darstellung ist sofort aktiv — für den Bibliothekar-Schalter kurz area52.service neu starten.",
+    settings_offline_hint: "Servereinstellungen nicht erreichbar. Bitte Verbindung prüfen.",
     settings_superseded_hint: "Du bist woanders angemeldet, bitte neu anmelden.",
     conn_superseded: "Woanders angemeldet",
   },
@@ -2659,6 +3840,9 @@ const I18N = {
     not_reported: "Not reported",
     model_imprecise: "model incomplete",
     tip_model_imprecise: "Exact model version or variant missing",
+    mention_room_hint: "Message in #{room} · wakes @{name}",
+    private_reply: "Private reply to {name}",
+    unknown_names: "Not found in this room: {names}. Check spelling.",
     mention_public_hint: "Public message in Main room · notifies @{name}",
     main_room: "Main room",
     all_agents_main: "All agents in Main room",
@@ -2667,7 +3851,7 @@ const I18N = {
     unread: "unread",
     hit_prefix: "Match",
     members_lbl: "Members",
-    all_word: "all",
+    none_word: "none",
     no_participants: "No participants",
     custom_room: "Custom room",
     file_word: "File",
@@ -2698,7 +3882,10 @@ const I18N = {
     opt_appearance: "Appearance (applied immediately)",
     opt_lang: "Language",
     lang_auto: "Use system language",
-    opt_theme: "Theme",
+    opt_theme: "Mode",
+    opt_style: "Theme",
+    style_stronghold: "Stronghold",
+    style_classic: "Classic",
     theme_night: "Night",
     theme_day: "Day",
     theme_light: "Day",
@@ -2711,8 +3898,14 @@ const I18N = {
     opt_compact_desc: "Tighter spacing to fit more messages on screen.",
     opt_notify: "Desktop notifications",
     opt_notify_desc: "Show a browser popup for new background messages.",
-    opt_librarian: "Connect Librarian",
-    opt_librarian_desc: "Enables or disables the optional local Librarian bridge.",
+    wakers_title: "Wake-ups",
+    wakers_desc: "Wakes the agent when new messages arrive, even without an open window. Applies immediately.",
+    waker_on: "On, listening",
+    waker_off: "Off",
+    waker_waiting: "On, but not running right now. Retrying every minute.",
+    waker_failed: "Switching failed:",
+    plugins_title: "Extensions",
+    plugins_error: "Extensions are off. Check plugins/installed.json and restart the chat server after correcting it.",
     room_modal_title: "New room / group",
     room_edit_title: "Edit room members",
     room_name_lbl: "Room name",
@@ -2763,7 +3956,33 @@ const I18N = {
     rev_untested: "Untested",
     rev_open_fail_warn: "WARNING: This ref has at least one open 'fail' report!",
     copy: "Copy",
+    expand_members: "Show members", collapse_members: "Hide members",
+    side_rooms: "Rooms",
+    crew_tip: "Click: mention @{name}",
+    side_agents: "Agents",
+    locks_title: "Reserved",
+    lock_release_btn: "Release",
+    lock_lt_1m: "<1 min",
+    lock_min: "{n} min left",
+    side_more_agents: "More agents",
+    btn_add_members: "+ Members",
     pres_waiting: "waiting",
+    pres_listening: "Listening",
+    pres_unresponsive: "Not responding",
+    pres_disconnected: "Not connected",
+    pres_last_reply: "last reply",
+    pres_no_reply: "no reply yet",
+    wait_min: "{n} min",
+    wait_hr: "{n} hr",
+    age_lt_1m: "<1 min ago",
+    age_min: "{n} min ago",
+    age_hr: "{n} hr ago",
+    age_yesterday: "yesterday",
+    age_days: "{n} days ago",
+    unresp_title: "Agent not responding",
+    unresp_click_tip: "Click for help & copyable prompt",
+    unresp_desc: "Check {name}'s window — the agent may be stuck or a helper script is waiting instead. Paste this to reconnect:",
+    unresp_dismiss_btn: "No reply needed",
     pres_recent_now: "active <1 min ago",
     pres_recent_min: "active {n} min ago",
     pres_away: "away",
@@ -2776,13 +3995,17 @@ const I18N = {
     ph_your_name: "Operator",
     lbl_advanced: "Advanced",
     tip_open_sidebar: "Channels & Crew",
-    theme_day_btn: "Day look",
-    theme_night_btn: "Night look",
+    theme_day_btn: "Switch to day look",
+    theme_night_btn: "Switch to night look",
+    msg_more: "Show full message",
+    msg_less: "Collapse",
     needs_you_title: "Needs you",
     needs_you_short: "Needs you",
     needs_you_sub: "open. Everything else runs without you.",
     needs_kind_fail: "Failed check",
     needs_kind_approval: "Approval",
+    needs_kind_decision: "Decision",
+    needs_kind_action: "Action",
     needs_kind_question: "Question",
     needs_kind_mention: "Mention",
     needs_btn_review: "Review",
@@ -2805,9 +4028,22 @@ const I18N = {
     appr_revoke_btn: "Revoke",
     appr_cancel_btn: "Not yet",
     appr_no_checks: "No review reports for this ref yet.",
-    today: "Today",
+    history_context: "Including older messages",
+    history_quiet: "No recent messages",
+    history_label: "History",
+    history_period: "Chat history, up to 250 messages",
+    history_day: "24 hours",
+    history_three: "3 days",
+    history_week: "7 days",
+    history_limit: "Last 250",
+    history_older: "Older",
+    history_newer: "Newer",
+    history_live: "Latest",
+    history_tasks: "Open tasks",
     empty_chat: "No messages yet — start typing.",
     no_hits: "No matches for",
+    search_limit: "Latest matches",
+    hit_range: "{shown} of {total} matches",
     hit_one: "1 match",
     hit_many: "matches",
     direct_to: "Direct to",
@@ -2823,7 +4059,7 @@ const I18N = {
     edit_empty: "Message cannot be empty.",
     confirm_delete: "Delete this message?",
     loading_settings: "Loading server settings …",
-    settings_offline_hint: "Appearance applies immediately — restart area52.service to toggle Librarian.",
+    settings_offline_hint: "Server settings unavailable. Check your connection.",
     settings_superseded_hint: "You are signed in elsewhere, please sign in again.",
     conn_superseded: "Signed in elsewhere",
   },
@@ -2844,6 +4080,9 @@ function t(key) {
 function applyUiLanguage() {
   document.documentElement.lang = resolvedLang();
   const sSearch = $("sidebar-search"); if (sSearch) sSearch.placeholder = t("search_chats");
+  $("history-bar").setAttribute("aria-label", t("history_label"));
+  $("history-period").setAttribute("aria-label", t("history_period"));
+  $("search-limit").setAttribute("aria-label", t("search_limit"));
   const fText = $("filter-text"); if (fText) fText.placeholder = t("search_in_chat");
   const mBox = $("message-content"); if (mBox) mBox.placeholder = t("composer_placeholder");
   const dLabel = $("drop-overlay-label"); if (dLabel) dLabel.textContent = t("drop_label");
@@ -2891,7 +4130,7 @@ const FONT_MAP = {
   mono: '"JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, monospace',
   serif: 'Georgia, "Noto Serif", serif',
 };
-const DEFAULT_UI_PREFS = { lang: "auto", theme: "wa-dark", font: "system", fontSize: 14, accent: "#00a884", compact: false, desktopNotify: false };
+const DEFAULT_UI_PREFS = { historyPeriod: "72", searchLimit: "25", lang: "auto", style: "stronghold", theme: "wa-dark", font: "system", fontSize: 14, accent: "#00a884", compact: false, desktopNotify: false };
 
 function loadUiPrefs() {
   try {
@@ -2899,6 +4138,9 @@ function loadUiPrefs() {
     if (raw) {
       const merged = { ...DEFAULT_UI_PREFS, ...JSON.parse(raw) };
       if (!["auto", "de", "en"].includes(merged.lang)) merged.lang = "auto";
+      if (!["stronghold", "classic"].includes(merged.style)) merged.style = "stronghold";
+      if (!["24", "72", "168", "all"].includes(merged.historyPeriod)) merged.historyPeriod = "72";
+      if (!["25", "50", "100", "all"].includes(merged.searchLimit)) merged.searchLimit = "25";
       if (merged.theme === "midnight") merged.theme = "wa-dark";
       return merged;
     }
@@ -2906,7 +4148,14 @@ function loadUiPrefs() {
   return { ...DEFAULT_UI_PREFS };
 }
 
+function saveUiPrefs(prefs) {
+  try { localStorage.setItem(UI_PREFS_KEY, JSON.stringify(prefs)); } catch { /* ignore */ }
+}
+
 function applyUiPrefs(prefs) {
+  $("history-period").value = prefs.historyPeriod;
+  $("search-limit").value = prefs.searchLimit;
+  document.body.dataset.style = prefs.style || "stronghold";
   document.body.dataset.theme = prefs.theme || "wa-dark";
   document.body.classList.toggle("compact", !!prefs.compact);
   const bodyStyle = document.body.style;
@@ -2920,7 +4169,7 @@ function applyUiPrefs(prefs) {
     bodyStyle.removeProperty("--wa-green");
     bodyStyle.removeProperty("--wa-green-hover");
   }
-  try { localStorage.setItem(UI_PREFS_KEY, JSON.stringify(prefs)); } catch { /* ignore */ }
+  saveUiPrefs(prefs);
   applyUiLanguage();
   if (typeof syncQuickThemeBtn === "function") syncQuickThemeBtn();
 }
@@ -2930,6 +4179,7 @@ applyUiPrefs(uiPrefs);
 
 function syncUiPrefsControls() {
   if ($("opt-lang")) $("opt-lang").value = uiPrefs.lang || "auto";
+  if ($("opt-style")) $("opt-style").value = uiPrefs.style || "stronghold";
   $("opt-theme").value = uiPrefs.theme;
   $("opt-font").value = uiPrefs.font;
   $("opt-fontsize").value = String(uiPrefs.fontSize);
@@ -2947,6 +4197,12 @@ if ($("opt-lang")) {
     uiPrefs.lang = $("opt-lang").value;
     applyUiPrefs(uiPrefs);
     renderMessages(false);
+  });
+}
+if ($("opt-style")) {
+  $("opt-style").addEventListener("change", () => {
+    uiPrefs.style = $("opt-style").value;
+    applyUiPrefs(uiPrefs);
   });
 }
 $("opt-theme").addEventListener("change", () => { uiPrefs.theme = $("opt-theme").value; applyUiPrefs(uiPrefs); });
@@ -2985,18 +4241,49 @@ $("reset-ui-prefs").addEventListener("click", () => {
 });
 
 const DEFAULT_KNOWN_AGENTS = [];
-let settingsDraft = { allowlist_enabled: false, allowed_agents: [], librarian_enabled: true };
+let settingsDraft = { allowlist_enabled: false, allowed_agents: [], enabled_plugins: [] };
+
+let installedPlugins = [];
+function renderPlugins(plugins) {
+  installedPlugins = Array.isArray(plugins) ? plugins : [];
+  const list = $("plugins-list");
+  list.replaceChildren();
+  $("plugins-section").hidden = !installedPlugins.length;
+  for (const plugin of installedPlugins) {
+    const row = document.createElement("label");
+    row.className = "toggle-row";
+    const info = document.createElement("span");
+    const title = document.createElement("strong");
+    const detail = document.createElement("small");
+    title.textContent = plugin.name;
+    detail.textContent = plugin.description;
+    info.append(title, detail);
+    const box = document.createElement("input");
+    box.type = "checkbox";
+    box.dataset.plugin = plugin.id;
+    box.checked = settingsDraft.enabled_plugins.includes(plugin.id);
+    box.addEventListener("change", () => {
+      const enabled = new Set(settingsDraft.enabled_plugins);
+      if (box.checked) enabled.add(plugin.id);
+      else enabled.delete(plugin.id);
+      settingsDraft.enabled_plugins = [...enabled];
+    });
+    row.append(info, box);
+    list.append(row);
+  }
+}
 
 function knownAgentNames() {
+  const plugins = new Set(installedPlugins.map(p => p.name.toLowerCase()));
   const seen = new Map();
   for (const n of DEFAULT_KNOWN_AGENTS) seen.set(n.toLowerCase(), n);
   for (const n of settingsDraft.allowed_agents || []) {
-    if (n && n.toLowerCase() !== "librarian") seen.set(n.toLowerCase(), n);
+    if (n && !plugins.has(n.toLowerCase())) seen.set(n.toLowerCase(), n);
   }
   for (const s of state.sessions) {
     if (s.session_id === "operator") continue;
     const raw = (s.agent_id || "").trim();
-    if (raw && raw.toLowerCase() !== "librarian" && !seen.has(raw.toLowerCase())) {
+    if (raw && !plugins.has(raw.toLowerCase()) && !seen.has(raw.toLowerCase())) {
       seen.set(raw.toLowerCase(), raw);
     }
   }
@@ -3026,19 +4313,80 @@ function renderSettingsChecklist() {
   }
 }
 
+let wakersTimer = 0;
+let wakersBusy = false;
+
+function renderWakers(wakers) {
+  $("wakers-section").hidden = wakers.length === 0;
+  const list = $("wakers-list");
+  for (const w of wakers) {
+    let row = [...list.children].find((el) => el.dataset.waker === w.name);
+    if (!row) {
+      row = document.createElement("label");
+      row.className = "toggle-row";
+      row.dataset.waker = w.name;
+      row.innerHTML = `<span><strong>${escapeHtml(w.name)}</strong><small aria-live="polite"></small></span><input type="checkbox" role="switch">`;
+      const box = row.querySelector("input");
+      box.addEventListener("change", () => switchWaker(w.name, box.checked));
+      list.append(row);
+    }
+    const small = row.querySelector("small");
+    const text = t(`waker_${w.state}`);
+    if (small.textContent !== text) small.textContent = text;
+    small.classList.toggle("is-warn", w.state === "waiting");
+    row.querySelector("input").checked = w.on;
+  }
+}
+
+async function loadWakers() {
+  clearTimeout(wakersTimer);
+  if ($("settings-modal").hidden) return;
+  try {
+    const data = await api("/v1/operator/wakers");
+    if (!wakersBusy) renderWakers(data?.wakers || []);
+  } catch {
+    if (!wakersBusy) $("wakers-section").hidden = true;
+  }
+  clearTimeout(wakersTimer);
+  wakersTimer = setTimeout(loadWakers, 3000);
+}
+
+async function switchWaker(name, on) {
+  wakersBusy = true;
+  try {
+    const data = await api("/v1/operator/wakers", { method: "POST", json: { name, on } });
+    renderWakers(data?.wakers || []);
+    setStatus("settings-status", "");
+  } catch (err) {
+    setStatus("settings-status", `${t("waker_failed")} ${err.message}`, true);
+  } finally {
+    wakersBusy = false;
+  }
+  clearTimeout(wakersTimer);
+  wakersTimer = setTimeout(loadWakers, 800);
+}
+
 async function openSettingsModal() {
   if (state.role !== "operator") return;
   syncUiPrefsControls();
   setStatus("settings-status", t("loading_settings"));
   $("settings-modal").hidden = false;
+  loadWakers();
+  renderPlugins([]);
+  $("save-settings").disabled = true;
   try {
     const data = await api("/v1/operator/settings");
     settingsDraft = {
       allowlist_enabled: !!data?.allowlist_enabled,
       allowed_agents: Array.isArray(data?.allowed_agents) ? [...data.allowed_agents] : [],
-      librarian_enabled: data?.librarian_enabled !== false,
+      enabled_plugins: Array.isArray(data?.enabled_plugins) ? [...data.enabled_plugins] : [],
     };
-    $("opt-librarian").checked = settingsDraft.librarian_enabled;
+    renderPlugins(data?.plugins);
+    if (data?.plugins_error) {
+      $("plugins-section").hidden = false;
+      $("plugins-list").textContent = t("plugins_error");
+    }
+    $("save-settings").disabled = false;
     $("opt-allowlist").checked = settingsDraft.allowlist_enabled;
     renderSettingsChecklist();
     setStatus("settings-status", "");
@@ -3063,9 +4411,6 @@ $("close-settings").addEventListener("click", closeSettingsModal);
 $("cancel-settings").addEventListener("click", closeSettingsModal);
 $("settings-modal").addEventListener("click", (e) => {
   if (e.target === $("settings-modal")) closeSettingsModal();
-});
-$("opt-librarian").addEventListener("change", () => {
-  settingsDraft.librarian_enabled = $("opt-librarian").checked;
 });
 $("opt-allowlist").addEventListener("change", () => {
   settingsDraft.allowlist_enabled = $("opt-allowlist").checked;
@@ -3175,10 +4520,26 @@ function closeRoomModal() {
   setStatus("room-modal-status", "");
 }
 $("new-room-btn").addEventListener("click", () => openRoomModal(null));
-$("edit-room-members-btn")?.addEventListener("click", () => {
-  const rm = activeRoomObj();
+document.addEventListener("click", (ev) => {
+  const btn = ev.target.closest?.("[data-crew]");
+  if (btn) insertCrewMention(btn.dataset.crew);
+  const rm = ev.target.closest?.("[data-crew-edit]") ? activeRoomObj() : null;
   if (rm) openRoomModal(rm);
+  const more = ev.target.closest?.("[data-expand]");
+  if (more) toggleLongMessage(more);
 });
+
+function toggleLongMessage(btn) {
+  const id = btn.dataset.expand;
+  const row = btn.closest(".msg-row");
+  const open = !state.expandedMessages.has(id);
+  if (open) state.expandedMessages.add(id);
+  else state.expandedMessages.delete(id);
+  row.classList.toggle("is-clipped", !open);
+  btn.setAttribute("aria-expanded", String(open));
+  btn.textContent = t(open ? "msg_less" : "msg_more");
+  if (!open) row.scrollIntoView({ block: "nearest" });
+}
 $("close-room-modal").addEventListener("click", closeRoomModal);
 $("cancel-room-modal").addEventListener("click", closeRoomModal);
 $("room-modal").addEventListener("click", (e) => { if (e.target === $("room-modal")) closeRoomModal(); });
@@ -3209,7 +4570,7 @@ $("create-room-submit").addEventListener("click", async () => {
     const created = await api("/v1/rooms", { method: "POST", json: { name, topic, members } });
     await loadRooms();
     if (created?.room_id) {
-      state.activeChat = created.room_id;
+      changeComposerChat(created.room_id);
       state.lastSidebarHtml = "";
       renderSidebar();
       renderChatHeader();
@@ -3238,19 +4599,21 @@ function normalizeSseBuffer(buffer, final = false) {
 async function handleEvent(event, snapshot) {
   if (!authIsCurrent(snapshot)) return;
   if (event.type === "message_updated" && event.message) {
-    upsertMessage(event.message);
-    renderSidebar();
-    renderMessages(false);
+    if (upsertMessage(event.message)) refreshMessage(event.message);
     return;
   }
   if (event.type === "rooms") {
     await loadRooms(snapshot);
     return;
   }
+  if (event.type === "locks" || event.type === "lock") {
+    await loadLocks(snapshot);
+    return;
+  }
   const msg = event.message || (event.message_id ? event : null);
   if (msg) {
     const isNew = !state.messages.some((m) => m.message_id === msg.message_id);
-    addMessage(msg);
+    if (!upsertMessage(msg)) return;
     if (msg.sender_session_id && !state.nameMap.has(msg.sender_session_id)) {
       scheduleLoadSessions(snapshot);
     }
@@ -3263,8 +4626,7 @@ async function handleEvent(event, snapshot) {
         state.lastSidebarHtml = "";
       }
     }
-    renderSidebar();
-    renderMessages();
+    refreshMessage(msg);
     if (isNew && msg.sender_session_id !== state.session?.session_id) {
       playPingSound();
       if (document.hidden) {
@@ -3392,8 +4754,40 @@ setInterval(() => {
     state.lastNeedsSig = "";
     renderSidebar();
     renderChatHeader();
+    void loadLocks();
+    // Age the live window even when no messages arrive. Never move a page being read.
+    if (!historyPage && historyBounds && !state.editingMessageId && !$("filter-text").value.trim()) {
+      const messages = visibleMessages();
+      if ((!historyBounds.preview && liveHistoryStart(messages) !== historyBounds.live) || quietHistory(messages) !== historyBounds.quiet) {
+        renderMessages(false);
+      }
+    }
   }
-}, 60_000);
+}, 30_000);
+window.addEventListener("resize", () => updateDesertSceneVisibility());
+
+$("close-unresponsive-modal")?.addEventListener("click", closeUnresponsiveModal);
+$("unresponsive-close-btn")?.addEventListener("click", closeUnresponsiveModal);
+$("unresponsive-dismiss-btn")?.addEventListener("click", () => {
+  const ctx = state.unresponsiveCtx;
+  if (ctx && ctx.agentKey && ctx.messageId) {
+    dismissUnresponsivePrompt(ctx.agentKey, ctx.messageId);
+  }
+  closeUnresponsiveModal();
+});
+$("unresponsive-modal")?.addEventListener("click", (ev) => {
+  if (ev.target === $("unresponsive-modal")) closeUnresponsiveModal();
+});
+$("unresponsive-copy-btn")?.addEventListener("click", async () => {
+  const txt = $("unresponsive-prompt")?.textContent || "";
+  try {
+    await navigator.clipboard.writeText(txt);
+    $("unresponsive-copy-btn").textContent = t("copied");
+    setTimeout(() => { if ($("unresponsive-copy-btn")) $("unresponsive-copy-btn").textContent = t("copy"); }, 1400);
+  } catch {
+    $("unresponsive-copy-btn").textContent = t("error_word");
+  }
+});
 
 $("approval-cancel")?.addEventListener("click", closeApprovalModal);
 $("close-approval-modal")?.addEventListener("click", closeApprovalModal);
@@ -3430,7 +4824,7 @@ $("approval-confirm")?.addEventListener("click", async () => {
     if (res?.message) {
       upsertMessage(res.message);
       closeApprovalModal();
-      renderMessages(false);
+      refreshMessage(res.message);
     } else {
       closeApprovalModal();
     }
@@ -3452,7 +4846,12 @@ function syncQuickThemeBtn() {
   const btn = $("quick-theme-btn");
   if (!btn) return;
   const isLight = document.body.dataset.theme === "light";
-  btn.textContent = isLight ? t("theme_night_btn") : t("theme_day_btn");
+  const label = isLight ? t("theme_night_btn") : t("theme_day_btn");
+  btn.title = label;
+  btn.setAttribute("aria-label", label);
+  btn.innerHTML = isLight
+    ? '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>'
+    : '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4.5"/><path d="M12 2v2.5M12 19.5V22M4.9 4.9l1.8 1.8M17.3 17.3l1.8 1.8M2 12h2.5M19.5 12H22M4.9 19.1l1.8-1.8M17.3 6.7l1.8-1.8"/></svg>';
 }
 $("quick-theme-btn")?.addEventListener("click", () => {
   uiPrefs.theme = document.body.dataset.theme === "light" ? "wa-dark" : "light";
@@ -3499,7 +4898,8 @@ document.addEventListener("keydown", (ev) => {
     return;
   }
   if (ev.key === "Escape") {
-    if (apprModal && !apprModal.hidden) closeApprovalModal();
+    if ($("unresponsive-modal") && !$("unresponsive-modal").hidden) closeUnresponsiveModal();
+    else if (apprModal && !apprModal.hidden) closeApprovalModal();
     else if ($("needs-you-rail")?.classList.contains("open")) $("needs-you-rail").classList.remove("open");
     else if ($("sidebar")?.classList.contains("mobile-open")) closeMobileSidebar();
   }

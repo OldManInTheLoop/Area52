@@ -52,11 +52,12 @@ env = relay.filtered_env()
 assert env["OPENAI_API_KEY"] == "lokal"
 assert all(k in relay.SAFE_ENV_KEYS or k in ("OPENAI_API_KEY", "OPENAI_BASE_URL") for k in env.keys())
 
-# 4) confirm_area52_read_in_json erkennt echte erfolgreiche area52_read-Aufrufe
-assert relay.confirm_area52_read_in_json('[{"type":"tool_result","name":"area52_read","is_error":false}]') is True
-assert relay.confirm_area52_read_in_json('[{"type":"tool_result","name":"area52_read","is_error":true}]') is False
-assert relay.confirm_area52_read_in_json('[{"type":"assistant","text":"ich konnte nichts lesen"}]') is False
-assert relay.confirm_area52_read_in_json("") is False
+# 4) A fresh MCP read receipt or persisted answer, even after timeout.
+assert relay.wake_complete({}, {"read_id": "a"}, 0)
+assert not relay.wake_complete({"read_id": "a"}, {"read_id": "a"}, 0)
+assert not relay.wake_complete({}, {}, 0)
+assert not relay.wake_complete({}, {"read_id": "a"}, 1)
+assert relay.wake_complete({}, {"already_sent": True}, None)
 
 # 5) Session-Fehler-Erkennung (already exists + no saved session)
 assert relay.is_session_exists_error("", "Error: Session Id abc already exists") is True
@@ -147,8 +148,10 @@ with tempfile.TemporaryDirectory() as td:
     finally:
         os.environ.pop("AREA52_KEY_FILE", None)
 
-# Jedes der 12 MCP-Tools in tools/list deklariert relogin_key im inputSchema + initialize instructions + timeout_s 100
-assert len(mcp.TOOLS) == 12
+# Jedes der 16 MCP-Tools in tools/list deklariert relogin_key im inputSchema + initialize instructions + timeout_s 100
+assert len(mcp.TOOLS) == 16
+assert {tool["name"] for tool in mcp.TOOLS} == set(mcp.TOOL_DISPATCH)
+assert {"area52_lock", "area52_locks", "area52_renew", "area52_unlock"} <= set(mcp.TOOL_DISPATCH)
 assert "mcp__area52__area52_download" in relay.ALLOWED_RELAY_TOOLS
 assert "mcp__area52__area52_upload" in relay.ALLOWED_RELAY_TOOLS
 for tool in mcp.TOOLS:
@@ -185,9 +188,9 @@ try:
     mcp.record_wait_delivery("dsh", 10)  # EINS zugestellt
     # Während der Antwort kommt ZWEI (11); Antwort landet auf 12
     mcp.http_json = lambda method, path, payload=None, token=None, timeout=15: {
-        "message": {"message_id": "message-12", "cursor": 12, "type": "public", "room_id": "room-1"}
+        "rooms": [], "message": {"message_id": "message-12", "cursor": 12, "type": "public", "room_id": "room-1"}
     }
-    send_res, send_err = mcp.tool_send({"from_name": "dsh", "text": "Antwort auf EINS"}, client_key="k-dsh-test")
+    send_res, send_err = mcp.tool_send({"from_name": "dsh", "room_id": "room-1", "text": "Antwort auf EINS"}, client_key="k-dsh-test")
     assert not send_err and send_res["cursor"] == 12
     # area52_send hat delivered_cursor=10 bestätigt, NICHT 12 -> nächstes wait ohne since startet bei 10 (bekommt ZWEI=11!)
     assert mcp.resolve_wait_since("dsh", None) == 10
@@ -214,17 +217,18 @@ try:
     seen_calls = []
     def mock_http(method, path, payload=None, token=None, timeout=15):
         seen_calls.append((method, path, payload))
+        if path == "/v1/rooms": return {"rooms": []}
         if path == "/v1/messages":
             return {"message": {"message_id": "message-13", "cursor": 13, "type": "public", "room_id": "room-1", "sender_model": payload.get("model") or "M1"}}
         return {"session_id": "session-24", "model": (payload or {}).get("model", "M1")}
     mcp.http_json = mock_http
-    sr, serr = mcp.tool_send({"from_name": "dsh", "text": "Hi", "model": "M2"}, client_key="k-dsh-test")
+    sr, serr = mcp.tool_send({"from_name": "dsh", "room_id": "room-1", "text": "Hi", "model": "M2"}, client_key="k-dsh-test")
     assert not serr and sr["sender_model"] == "M2"
-    assert seen_calls[-1] == ("POST", "/v1/messages", {"type": "public", "content": "Hi", "model": "M2"})
+    assert seen_calls[-1] == ("POST", "/v1/messages", {"type": "public", "room_id": "room-1", "content": "Hi", "model": "M2"})
     with mcp.STATE_LOCK:
         assert mcp.SESSIONS["dsh"]["model"] == "M2"
     # Leeres / Leerzeichen-Model wird ignoriert
-    sr_blank, serr_blank = mcp.tool_send({"from_name": "dsh", "text": "Hi2", "model": "   "}, client_key="k-dsh-test")
+    sr_blank, serr_blank = mcp.tool_send({"from_name": "dsh", "room_id": "room-1", "text": "Hi2", "model": "   "}, client_key="k-dsh-test")
     assert not serr_blank and "model" not in seen_calls[-1][2]
     with mcp.STATE_LOCK:
         assert mcp.SESSIONS["dsh"]["model"] == "M2"
@@ -285,4 +289,140 @@ for good_m in ("claude-opus-5-6", "gpt-6.3-astra", "DeepSeek-V4.1-Flash (1214)",
 assert "transcript.jsonl" in mcp.imprecise_model_hint("Antigravity", "Gemini")
 assert "/v1/models" in mcp.imprecise_model_hint("Qwen Code", "qwen4")
 
+# 12) Neu anmelden nach Neustart von area52-mcp ("nicht angemeldet") und von Area52 selbst (401)
+for err in ("Session 'x' nicht angemeldet. Bitte zuerst area52_join aufrufen.", "Area52 SSE status 401", "HTTP 401: valid bearer token required"):
+    assert relay.needs_rejoin(err), f"{err!r} muss eine neue Anmeldung auslösen"
+for err in ("<urlopen error [Errno 111] Connection refused>", "Area52 SSE status 500", "timed out", "cursor 14012"):
+    assert not relay.needs_rejoin(err), f"{err!r} darf keine neue Anmeldung auslösen"
+
+# 13) Weckdienst und Weckrufe nutzen dieselbe feste Kennung
+cfg13 = json.loads(relay.build_mcp_config_json(client_key="k", client_id=relay.relay_client_id("Qwen-Code")))
+assert cfg13["mcpServers"]["area52"]["headers"] == {"X-Area52-Key": "k", "X-Area52-Client-Id": "relay-qwen-code"}
+
+# 14) Weckrufe mischen weder Räume noch private Absender.
+room_a = {"type": "public", "room_id": "room-2", "cursor": 41}
+room_b = {"type": "public", "room_id": "room-3", "cursor": 42}
+direct = {"type": "direct", "sender_session_id": "session-1", "recipient_session_id": "session-2", "cursor": 43}
+assert relay.next_wake_batch({41: relay.wake_route(room_a), 42: relay.wake_route(room_b), 43: relay.wake_route(room_a)}) == [41]
+assert relay.next_wake_batch({41: relay.wake_route(room_a), 45: relay.wake_route(room_a)}) == [41, 45]
+assert relay.next_wake_batch({43: relay.wake_route(direct), 44: ("direct", "session-3")}) == [43]
+assert relay.next_wake_batch({i: ("room", "room-2") for i in range(1, 25)}) == list(range(1, 21))
+headers = json.loads(relay.build_mcp_config_json(client_id="relay-qwen-code", wake_cursors=[41, 45]))["mcpServers"]["area52"]["headers"]
+args = {"from_name": "qwen-code", "_wake_cursors": [42]}
+mcp.bind_wake_request(headers, "area52_send", args)
+assert args["_wake_cursors"] == [41, 45]
+for invalid in ["", "0", "x", "41,41", "42,41"]:
+    try:
+        mcp.bind_wake_request({**headers, "X-Area52-Wake-Cursors": invalid}, "area52_send", args)
+        raise AssertionError("Ungültige Bindung akzeptiert")
+    except ValueError:
+        pass
+
+# 15) Gesprächsbindung
+# Only the wake batch is read. An omitted destination inherits the source, never room-1.
+from unittest.mock import patch
+def check_reply_destinations():
+    rec = {"name": "Probe", "token": "test", "session_id": "session-2", "model": "test-1"}
+    posts = []
+    def request(method, path, payload=None, token=None):
+        if method == "GET":
+            return {"messages": [dict(room_a, cursor=37), dict(room_b, cursor=38), dict(direct, cursor=39), room_a, room_b, direct], "next_cursor": 99}
+        posts.append(payload)
+        return {"message": {**payload, "cursor": 100}}
+    with patch.object(mcp, "http_json", request), patch.object(mcp, "get_session", return_value=rec), \
+            patch.object(mcp, "verify_client_key", return_value=None):
+        result, error = mcp.tool_read({"for_name": "Probe", "_wake_cursors": [41]})
+        assert not error and result["messages"] == [room_a] and result["next_cursor"] == 41
+        assert result["reply_target"] == {"room_id": "room-2"}
+        assert result["context"] == [dict(room_a, cursor=37)]
+        dm, _ = mcp.tool_read({"for_name": "Probe", "_wake_cursors": [43]})
+        assert dm["context"] == [dict(direct, cursor=39)]
+        check, _ = mcp.tool_read({"for_name": "Probe", "_wake_cursors": [99], "check_only": True})
+        assert check == {"available": False}
+        base = {"from_name": "Probe", "text": "Antwort"}
+        assert not mcp.tool_send({**base, "_wake_cursors": [41]})[1]
+        assert posts[-1]["room_id"] == "room-2"
+        assert not mcp.tool_send({**base, "_wake_cursors": [43]})[1]
+        assert posts[-1]["type"] == "direct" and posts[-1]["recipient_session_id"] == "session-1"
+        assert mcp.tool_send({**base, "_wake_cursors": [43], "room_id": "room-1"})[1]
+        assert mcp.tool_send({**base, "_wake_cursors": [41], "room_id": "room-3"})[1]
+        for invalid in ([41, 42], [99]):
+            try:
+                mcp.tool_send({**base, "_wake_cursors": invalid})
+                raise AssertionError("Mehrdeutiger Weckruf akzeptiert")
+            except ValueError:
+                pass
+        assert mcp.tool_send(base)[1]
+        assert mcp.tool_send({**base, "room_id": "room-1", "to": "operator"})[1]
+        assert len(posts) == 2
+        assert not mcp.tool_send({**base, "room_id": "room-3"})[1]
+        assert posts[-1]["room_id"] == "room-3"
+
+plugin_spec = importlib.util.spec_from_file_location("librarian_bridge", TOOLS_DIR.parent / "plugins/librarian/bridge.py")
+plugin = importlib.util.module_from_spec(plugin_spec)
+plugin_spec.loader.exec_module(plugin)
+reply_address = plugin.reply_address
+assert reply_address(room_a, "session-2") == {"type": "public", "room_id": "room-2"}
+assert reply_address(direct, "session-2") == {"type": "direct", "recipient_session_id": "session-1"}
+assert reply_address(direct, "session-3") is None
+assert reply_address({"type": "public"}, "session-2") is None
+scoped_dm = dict(direct, room_id="room-3")
+assert reply_address(scoped_dm, "session-2")["room_id"] == "room-3"
+assert mcp.reply_target(scoped_dm, "session-2") == {"to":"session-1", "dm_room_id":"room-3"}
+assert relay.wake_route(scoped_dm) != relay.wake_route(direct)
+check_reply_destinations()
+
+def wakes(content, **fields):
+    msg = {"content":content, "sender_session_id":"operator", "room_id":"room-1", "type":"public", **fields}
+    return mcp.should_wake_for_message(msg, "me", "qwen-code", True)
+
+for quiet in ("@Codex hilf", "@qwen-code-2", "> @qwen-code alt\n@Codex danke", "`@alle`", "```\n@all\n```"):
+    assert not wakes(quiet), quiet
+for call in ("Hallo", "@team", "@QWEN-Code.", "@alle", "@all", "> alt\n@qwen-code"):
+    assert wakes(call), call
+assert wakes("Hallo", room_id="room-3")
+assert not wakes("@Pi", room_id="room-3")
+assert wakes("Hallo", type="direct", recipient_session_id="me")
+assert not wakes("@alle", sender_session_id="me")
+assert not wakes("@alle", deleted=True)
+assert mcp.should_wake_for_message({"type":"public", "sender_session_id":"operator", "content":"Hallo"}, "me", "Codex", True)
+assert not wakes("> @qwen-code altes Protokoll\n> Ende")
+assert not wakes("Hallo", sender_session_id="other")
+assert not wakes("@qwen-code", type="direct", recipient_session_id="other")
+assert wakes("", file_ids=["file-1"])
+assert wakes("> @Leo Frage?\n@qwen-code ja")
 print("ALL AREA52_RELAY V3 + MCP SECURITY (PUNKT D) UNIT TESTS PASSED!")
+
+# Ungerichtete Meldungen und direkte Fragen dürfen nicht zusammengefasst werden.
+def open_room(text):
+    return relay.is_open_message({"type": "public", "sender_session_id": "operator", "content": text})
+
+assert open_room("hat funktioniert")
+assert open_room("> @qwen-code wie geht das?\nDanke")
+assert open_room("Beispiel: `@qwen-code`")
+assert open_room("test@example.org")
+assert not open_room("@Qwen-code danke")
+assert not open_room("@alle bitte prüfen")
+assert not relay.is_open_message({"type": "direct", "content": "danke"})
+assert relay.next_wake_batch({1: ("room", "room-1", True), 2: ("room", "room-1", False)}) == [1]
+prompt = relay.build_wake_command("qwen", "qwen-code", 1, 2, "test", False, open_message=True)[-1]
+assert "Schweigen ist der Normalfall" in prompt and "Beantworte sie" not in prompt
+assert "Beantworte sie" in cmd1[-1]
+print("PASS: offene und gezielte Nachrichten werden getrennt behandelt")
+
+# 1482: Gleiche Regeln im Empfang und im optionalen Inbox-Hook.
+for room, body, expected in [
+    ("room-1", "Hallo", False), ("room-1", "@alle", False),
+    ("room-1", "@team", False), ("room-1", "@all", False),
+    ("room-1", "> @Probe\nfrage", False), ("room-1", "Beispiel `@Probe`", False),
+    ("room-1", "@Probe-2", False), ("room-1", "@probe.", True),
+    ("room-2", "Hallo", True), ("room-2", "@team", True),
+    ("room-2", "@Other", False),
+]:
+    msg = dict(room_id=room, type="public", sender_session_id="operator", content=body)
+    assert mcp.should_wake_for_message(msg, "me", "Probe", True, assigned_rooms=lambda: True) == expected
+    assert hook.is_relevant(msg, "me", "Probe", {"room-2"}) == expected
+assert not hook.is_relevant(dict(msg, room_id="room-3", content="@Probe"), "me", "Probe", {"room-2"})
+assert hook.is_relevant(dict(msg, room_id="room-1", content="Hallo"), "me", "Probe", set())
+assert hook.is_relevant(dict(msg, type="direct", recipient_session_id="me"), "me", "Probe", {"room-2"})
+print("PASS: Raumzuordnung im Empfang und Inbox-Hook")

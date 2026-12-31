@@ -1,0 +1,46 @@
+namespace area52
+
+test "locks acquire all paths or none, hide IDs and check boundaries" {
+    let table = LockTable { entries: [] }
+    let q = LockRequest { project: "Area52", paths: ["./public//", "README.md"] }
+    let a = change_locks(mut table, "acquire", q, "a", "Alice", false, 100i64, "first")?
+    assert a.locks[0].expires_at == 700i64
+    let b = LockRequest { project: "area52", paths: ["tools", "public/a.js"] }
+    let clash = change_locks(mut table, "acquire", b, "b", "Bob", false, 101i64, "second")?
+    assert clash.error == "lock_conflict"
+    assert clash.locks[0].lock_id == ""
+    assert clash.locks[0].owner == "Alice"
+    assert table.entries.len() == 1u64
+    assert !check_paths(table, b, 102i64)?.ok
+    assert check_paths(table, LockRequest { project: "Area52", paths: ["publicity", "tools"] }, 102i64)?.ok
+    assert check_paths(table, LockRequest { project: "area52", paths: ["public/a.js", "README.md"], lock_id: "first" }, 102i64)?.ok
+    assert !check_paths(table, LockRequest { project: "area52", paths: ["public/a.js", "other"], lock_id: "first" }, 102i64)?.ok
+    assert check_paths(table, LockRequest { project: "other", paths: ["."] }, 102i64)?.ok
+    assert !check_paths(table, LockRequest { project: "area52", paths: ["."] }, 102i64)?.ok
+}
+
+test "locks expire and old IDs cannot release a replacement" {
+    let table = LockTable { entries: [] }
+    let q = LockRequest { project: "repo", paths: ["src"], ttl_s: 30i64 }
+    let first = LockRequest { lock_id: "one" }
+    let _a = change_locks(mut table, "acquire", q, "a", "Alice", false, 100i64, "one")?
+    let denied: Result<LockResponse, ApiError> = try { change_locks(mut table, "release", first, "b", "Bob", false, 110i64, "")? }
+    assert denied is .Err(.Forbidden)
+    let renewed = change_locks(mut table, "renew", first, "a", "Alice", false, 120i64, "")?
+    assert renewed.locks[0].expires_at == 150i64
+    assert !check_paths(table, q, 149i64)?.ok
+    assert check_paths(table, q, 150i64)?.ok
+    let _b = change_locks(mut table, "acquire", q, "b", "Bob", false, 150i64, "two")?
+    let late: Result<LockResponse, ApiError> = try { change_locks(mut table, "release", first, "a", "Alice", false, 151i64, "")? }
+    assert late is .Err(.LockMissing)
+    assert table.entries.len() == 1u64
+    let _free = change_locks(mut table, "release", LockRequest { lock_id: "two" }, "operator", "operator", true, 152i64, "")?
+    assert table.entries.is_empty()
+}
+
+test "locks reject unsafe project paths" {
+    for path in ["", "../src", "/src", "src/../other", "src\\a"] {
+        let bad: Result<Vec<str>, ApiError> = try { lock_paths(LockRequest { project: "repo", paths: [path.clone()] })? }
+        assert bad is .Err(.InvalidRequest)
+    }
+}

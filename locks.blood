@@ -1,0 +1,163 @@
+namespace area52
+
+@derive(std.Json)
+pub struct LockRequest {
+    pub project: str = "",
+    pub paths: Vec<str> = [],
+    pub ttl_s: i64 = 600i64,
+    pub lock_id: str = "",
+}
+
+@derive(std.Json)
+pub struct WorkLock {
+    pub lock_id: str,
+    pub project: str,
+    pub paths: Vec<str>,
+    pub owner: str,
+    pub expires_at: i64,
+}
+
+pub struct HeldLock {
+    pub item: WorkLock,
+    pub sid: str,
+    pub ttl: i64,
+}
+
+pub struct LockTable { pub entries: Vec<HeldLock> }
+
+@derive(std.Json)
+pub struct LockResponse {
+    pub locks: Vec<WorkLock>,
+    pub error: str = "",
+}
+
+@derive(std.Json)
+pub struct LockCheck {
+    pub ok: bool,
+    pub reason: str,
+    pub owner: str = "",
+    pub expires_at: i64 = 0i64,
+}
+
+priv fn lock_paths(q: LockRequest) -> Vec<str> fails { ApiError } {
+    if q.project.trim() != q.project || q.project.is_empty() || q.project.len() > 128u64 ||
+        q.project.contains("/") || q.project.contains("\\") || q.project == "." || q.project == ".." ||
+        q.paths.is_empty() || q.paths.len() > 256u64 {
+        fail ApiError.InvalidRequest {}
+    }
+    let out: Vec<str> = []
+    for path in q.paths {
+        if path.is_empty() || path.len() > 1024u64 || path.starts_with("/") || path.contains("\\") {
+            fail ApiError.InvalidRequest {}
+        }
+        let parts: Vec<str> = []
+        for part in path.split("/") {
+            if part == ".." {
+                fail ApiError.InvalidRequest {}
+            }
+            if !part.is_empty() && part != "." {
+                parts.push(part.clone())
+            }
+        }
+        let clean: str = if parts.is_empty() { "." } else { std.text.join(parts, "/") }
+        if !out.contains(clean) {
+            out.push(clean)
+        }
+    }
+    out
+}
+
+priv fn covers_path(base: str, path: str) -> bool {
+    base == "." || path == base || path.starts_with("$base/")
+}
+
+priv fn overlaps_paths(a: Vec<str>, b: Vec<str>) -> bool {
+    for left in a {
+        for right in b {
+            if covers_path(left, right) || covers_path(right, left) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn covers_all(bases: Vec<str>, paths: Vec<str>) -> bool {
+    for path in paths {
+        let found: bool = false
+        for base in bases {
+            if covers_path(base, path) {
+                found = true
+                break
+            }
+        }
+        if !found { return false }
+    }
+    true
+}
+
+// The hook knows only its own random lock ID. Never return an ID here.
+priv fn check_paths(table: LockTable, q: LockRequest, now: i64) -> LockCheck fails { ApiError } {
+    let paths: Vec<str> = lock_paths(q)?
+    for entry in table.entries {
+        let item = entry.item
+        if item.expires_at > now && eq_ignore_ascii_case(item.project, q.project) {
+            if q.lock_id.is_empty() && overlaps_paths(item.paths, paths) {
+                return LockCheck { ok: false, reason: "conflict", owner: item.owner.clone(), expires_at: item.expires_at }
+            }
+            if !q.lock_id.is_empty() && item.lock_id == q.lock_id {
+                let ok: bool = covers_all(item.paths, paths)
+                return LockCheck { ok, reason: if ok { "covered" } else { "not_covered" }, owner: item.owner.clone(), expires_at: item.expires_at }
+            }
+        }
+    }
+    let free: bool = q.lock_id.is_empty()
+    LockCheck { ok: free, reason: if free { "free" } else { "missing_or_expired" } }
+}
+
+priv fn visible_lock(entry: HeldLock, sid: str, operator: bool) -> WorkLock {
+    let item = entry.item.clone()
+    if !operator && entry.sid != sid { item.lock_id = "" }
+    item
+}
+
+priv fn change_locks(mut table: LockTable, action: str, q: LockRequest, sid: str, owner: str, operator: bool, now: i64, fresh: str) -> LockResponse fails { ApiError } {
+    let active: Vec<HeldLock> = []
+    for entry in table.entries {
+        if entry.item.expires_at > now { active.push(entry.clone()) }
+    }
+    table.entries = active
+    if action == "acquire" {
+        let paths: Vec<str> = lock_paths(q)?
+        if q.ttl_s < 10i64 || q.ttl_s > 3600i64 || fresh.is_empty() { fail ApiError.InvalidRequest {} }
+        for entry in table.entries {
+            if eq_ignore_ascii_case(entry.item.project, q.project) && overlaps_paths(entry.item.paths, paths) {
+                return LockResponse { locks: [visible_lock(entry, sid, operator)], error: "lock_conflict" }
+            }
+        }
+        if table.entries.len() >= 256u64 { fail ApiError.InvalidRequest {} }
+        let item = WorkLock { lock_id: fresh.clone(), project: q.project.clone(), paths, owner: owner.clone(), expires_at: now + q.ttl_s }
+        table.entries.push(HeldLock { item: item.clone(), sid: sid.clone(), ttl: q.ttl_s })
+        return LockResponse { locks: [item] }
+    }
+    let keep: Vec<HeldLock> = []
+    let result: Vec<WorkLock> = []
+    let found: bool = false
+    for entry in table.entries {
+        let current = entry.clone()
+        if action == "list" {
+            result.push(visible_lock(entry, sid, operator))
+        } else if entry.item.lock_id == q.lock_id {
+            found = true
+            if entry.sid != sid && !(operator && action == "release") { fail ApiError.Forbidden {} }
+            if action == "release" { continue }
+            if action != "renew" { fail ApiError.InvalidRequest {} }
+            current.item.expires_at = now + entry.ttl
+            result.push(current.item.clone())
+        }
+        keep.push(current)
+    }
+    if action != "list" && !found { fail ApiError.LockMissing {} }
+    table.entries = keep
+    LockResponse { locks: result }
+}

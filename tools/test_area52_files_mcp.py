@@ -73,6 +73,8 @@ class MockArea52Handler(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         tok = self._auth_token()
+        if self.path == "/v1/rooms":
+            return self._json(200, {"rooms": []})
         if self.path.startswith("/v1/files/"):
             fid = urllib.parse.unquote(self.path[len("/v1/files/"):])
             rec = MockArea52Handler.files.get(fid)
@@ -146,7 +148,7 @@ class TestArea52FilesMcp(unittest.TestCase):
 
         # Alice hängt file_id an öffentliche Nachricht
         sent, err_s = mcp.tool_send(
-            {"from_name": "Alice", "text": "Siehe Anhang", "file_ids": [fid]},
+            {"from_name": "Alice", "room_id": "room-1", "text": "Siehe Anhang", "file_ids": [fid]},
             client_key="key-alice-123456",
         )
         self.assertFalse(err_s)

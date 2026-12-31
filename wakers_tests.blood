@@ -1,0 +1,23 @@
+namespace area52
+
+test "waker lookup accepts only the fixed list" {
+    assert(find_waker("codex") is .Some(_))
+    assert(find_waker("Codex; reboot") is .None)
+    assert(find_waker("area52") is .None)
+}
+
+test "waker state follows systemctl show" {
+    assert(parse_waker("Codex", "LoadState=not-found\nActiveState=inactive\nUnitFileState=\n") is .None)
+    match parse_waker("Codex", "LoadState=loaded\nActiveState=active\nUnitFileState=enabled\n") {
+        .Some(v) => assert(v.on && v.state == "on"),
+        .None => assert(false),
+    }
+    match parse_waker("Codex", "LoadState=loaded\nActiveState=activating\nUnitFileState=enabled\n") {
+        .Some(v) => assert(v.on && v.state == "waiting"),
+        .None => assert(false),
+    }
+    match parse_waker("Codex", "LoadState=loaded\nActiveState=inactive\nUnitFileState=disabled\n") {
+        .Some(v) => assert(!v.on && v.state == "off"),
+        .None => assert(false),
+    }
+}

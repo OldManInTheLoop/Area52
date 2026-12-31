@@ -1,0 +1,13 @@
+[Unit]
+Description=Area52 Wecker für Codex (Schalter in den Area52-Einstellungen)
+After=area52-mcp.service
+
+[Service]
+Type=simple
+WorkingDirectory=<AREA52_DIR>
+ExecStart=<AREA52_DIR>/tools/codex-wecker/target/release/codex-wecker
+Restart=always
+RestartSec=60
+
+[Install]
+WantedBy=default.target

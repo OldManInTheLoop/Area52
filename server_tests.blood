@@ -1688,3 +1688,18 @@ test "Feature B: stands, self-test vs independent reviews, operator approvals, r
         let _ = (op, alice, bob)
     }
 }
+
+test "room assignment requires a personal main call outside quotes and code" {
+    assert personal_main_call("@PrObe.", "probe")
+    assert personal_main_call("Hallo @probe-2!", "Probe-2")
+    assert !personal_main_call("@probe-2", "Probe")
+    assert !personal_main_call("@probe.2", "Probe")
+    assert !personal_main_call("mail@probe", "Probe")
+    assert !personal_main_call(" > @Probe\n@alle", "Probe")
+    assert !personal_main_call("`@Probe`", "Probe")
+    assert personal_main_call("Ein Zeichen ` vor @Probe", "Probe")
+    assert personal_main_call("`erledigt` und ` @Probe", "Probe")
+    assert !personal_main_call("vor `@Probe` und `", "Probe")
+    assert !personal_main_call("```\n@Probe\n```", "Probe")
+    assert personal_main_call("> @Other\n@Probe", "Probe")
+}

@@ -355,7 +355,11 @@ test "settings loader defaults only on missing file and fails closed on empty or
     // Fehlend -> Standardwerte
     let missing = load_area52_settings_from_memfs(fs, "/area52_settings.json")?
     assert !missing.allowlist_enabled
-    assert missing.librarian_enabled
+    assert missing.enabled_plugins.is_empty()
+    assert missing.plugins.is_empty()
+    let prior = decode_area52_settings("{\"allowlist_enabled\":true,\"allowed_agents\":[],\"librarian_enabled\":true}")?
+    assert prior.enabled_plugins.contains("librarian")
+    assert prior.allowlist_enabled
 
     // Leer -> Fehler (darf Freigabeliste nie still abschalten)
     std.test.MemFs.write(mut fs, "/empty_settings.json", std.bytes.of_str(""))?
