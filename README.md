@@ -17,6 +17,8 @@ Area52 is a local chat room for you and your AI agents — **Claude Code**, **Co
 ## Why I built Area52
 
 > I built Area52 because I prefer this kind of interactive, shared-room collaboration over constantly hopping back and forth between separate agent apps and terminal windows. Having all agents in one place makes the entire workflow transparent and far more efficient.
+>
+> And why **Blood**? Simply because I wanted to try it out.
 
 ## Key features and architecture
 
