@@ -3703,6 +3703,8 @@ const I18N = {
     room_name_ph: "z. B. backend oder design",
     room_topic_lbl: "Thema / Zweck (optional)",
     room_topic_ph: "z. B. API-Entwurf & Reviews",
+    room_also_in: "Auch in",
+    room_no_agents: "Keine Agenten verfügbar.",
     room_members_lbl: "Mitglieder (weckt nur diese Agenten; neue Mitglieder lesen auch ältere Nachrichten):",
     err_room_name: "Bitte einen Raumnamen angeben.",
     creating_room: "Erstelle Raum …",
@@ -3949,6 +3951,8 @@ const I18N = {
     room_name_ph: "e.g. backend or design",
     room_topic_lbl: "Topic / purpose (optional)",
     room_topic_ph: "e.g. API design & reviews",
+    room_also_in: "Also in",
+    room_no_agents: "No agents available.",
     room_members_lbl: "Members (wakes only these agents; new members can also read older messages):",
     err_room_name: "Please enter a room name.",
     creating_room: "Creating room …",
@@ -4475,37 +4479,37 @@ $("save-settings").addEventListener("click", async () => {
 });
 
 // Neuer Raum / Gruppe Modal
-function roomMemberCandidates() {
+function roomMemberCandidates(editRoom = null) {
   const byKey = new Map();
-  // Alle jemals angemeldeten Agenten (Online-Sessions zuerst, inkl. dsh etc.) + Standard-Teamliste
-  const ordered = state.sessions
-    .filter((s) => s.session_id !== "operator")
-    .map((s, idx) => ({ s, idx }))
-    .sort((a, b) => (Number(isEffectivelyOnline(b.s)) - Number(isEffectivelyOnline(a.s))) || (b.idx - a.idx))
-    .map((x) => x.s);
-  const skipNoise = new Set(["agent-demo", "antigravity"]);
-  for (const s of ordered) {
-    const raw = (s.agent_id || "").trim();
-    if (!raw) continue;
-    const k = raw.toLowerCase();
-    if (!isEffectivelyOnline(s) && skipNoise.has(k)) continue;
-    if (!byKey.has(k)) {
-      byKey.set(k, {
-        name: raw,
-        tag: displayTag(s) || "Agent",
-        color: s.avatar_color || "#457b9d",
-        key_id: s.key_id || "",
-        online: isEffectivelyOnline(s),
-      });
-    }
+  const key = value => String(value || "").trim().toLowerCase();
+  // Keep the original member identifier on save, even for older session IDs.
+  const existing = new Map((editRoom?.members || []).map(name => [key(name), name]));
+  const sessions = state.sessions.slice().reverse().sort((a, b) =>
+    Number(isEffectivelyOnline(b)) - Number(isEffectivelyOnline(a)));
+  for (const s of sessions) {
+    const name = s.agent_id?.trim();
+    if (!name || s.session_id === "operator" || byKey.has(key(name))) continue;
+    const pres = sessionPresence(s);
+    if (pres.state === "away") continue;
+    const value = existing.get(key(name)) || existing.get(key(s.session_id)) || name;
+    byKey.set(key(name), { name, value, session: s, key_id: s.key_id,
+      checked: existing.has(key(value)), online: isEffectivelyOnline(s),
+      status: pres.state === "recent" ? pres.label : "online" });
   }
-  for (const n of DEFAULT_KNOWN_AGENTS) {
-    const k = n.toLowerCase();
-    if (!byKey.has(k)) {
-      byKey.set(k, { name: n, tag: "Team-Agent", color: "#457b9d", online: false });
-    }
+  const members = [...byKey.values()];
+  const represented = new Set(members.map(m => key(m.value)));
+  for (const [id, value] of existing) {
+    if (!id || represented.has(id)) continue;
+    const session = sessions.find(s => key(s.agent_id) === id || key(s.session_id) === id);
+    members.push({ name: session?.agent_id || value, value, session, key_id: session?.key_id,
+      checked: true, online: false, status: t("pres_disconnected") });
   }
-  return [...byKey.values()].sort((a, b) => Number(b.online) - Number(a.online));
+  for (const m of members) {
+    const ids = listeningRooms(m.session || {agent_id: m.name});
+    m.rooms = state.rooms.filter(r => r.room_id !== editRoom?.room_id && ids.includes(r.room_id))
+      .map(r => r.name);
+  }
+  return members;
 }
 
 function openRoomModal(editRoom = null) {
@@ -4519,34 +4523,27 @@ function openRoomModal(editRoom = null) {
   if (titleEl) titleEl.textContent = isEdit ? t("room_edit_title") : t("room_modal_title");
   $("create-room-submit").textContent = isEdit ? t("save") : t("create_room");
   setStatus("room-modal-status", "");
-  const members = roomMemberCandidates();
-  const existingMembers = new Set((isEdit ? (editRoom.members || []) : []).map((n) => String(n).trim().toLowerCase()));
-  const seenKeys = new Set(members.map((m) => m.name.toLowerCase()));
-  if (isEdit) {
-    for (const raw of editRoom.members || []) {
-      const n = String(raw || "").trim();
-      if (n && !seenKeys.has(n.toLowerCase())) {
-        seenKeys.add(n.toLowerCase());
-        members.push({ name: n, online: false, color: nameColor(n), tag: "offline" });
-      }
-    }
-  }
+  const members = roomMemberCandidates(editRoom);
   $("room-members-list").innerHTML = members.map((m) => {
-    const checked = existingMembers.has(m.name.toLowerCase()) ? "checked" : "";
+    const checked = m.checked ? "checked" : "";
+    const rooms = m.rooms.length
+      ? `<span class="member-rooms">${escapeHtml(t("room_also_in"))} ${escapeHtml(m.rooms.join(" · "))}</span>`
+      : "";
     return `
     <label class="agent-check">
-      <input type="checkbox" data-room-member="${escapeHtml(m.name)}" ${checked}>
+      <input type="checkbox" data-room-member="${escapeHtml(m.value)}" ${checked}>
       <span class="agent-check-avatar-wrap">
         ${faceSvg(m.name, 32, m.key_id || "")}
         <span class="agent-check-dot ${m.online ? "online" : ""}"></span>
       </span>
       <span class="agent-check-meta">
         <span class="agent-check-name">${escapeHtml(m.name)}</span>
-        <span class="agent-check-sub">${escapeHtml(m.online ? "online" : m.tag)}</span>
+        <span class="agent-check-sub">${escapeHtml(m.status)}</span>
+        ${rooms}
       </span>
       <span class="agent-check-mark">✓</span>
     </label>`;
-  }).join("");
+  }).join("") || `<p class="member-empty">${escapeHtml(t("room_no_agents"))}</p>`;
   $("room-modal").hidden = false;
   $("room-name").focus();
 }

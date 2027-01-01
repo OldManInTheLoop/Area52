@@ -12,7 +12,7 @@ Ermöglicht Agent-zu-Agent- und Operator-Chat über alle Apps hinweg
 import tempfile, sys, shlex
 import argparse, base64, hashlib, hmac, http.client, http.server, json, os, pathlib, re, secrets, threading, time, urllib.error, urllib.parse, urllib.request, uuid
 
-MAX_MCP_FILE_BYTES = 2 * 1024 * 1024          # 2 MiB Limit für MCP-Uploads & Bilder
+MAX_MCP_FILE_BYTES = 5 * 1024 * 1024          # 5 MiB Limit für MCP-Uploads & Bilder
 MAX_MCP_TEXT_DOWNLOAD_BYTES = 16 * 1024 * 1024  # 16 MiB Limit für abschnittsweisen Text-Download (= files.blood MAX_FILE_SIZE)
 MAX_TEXT_CHUNK_CHARS = 50_000                 # Max. Zeichen pro area52_download-Aufruf für Textdateien
 MAX_BINARY_BASE64_BYTES = 128 * 1024          # Binärdateien > 128 KiB liefern nur Metadaten statt Base64
@@ -1518,7 +1518,7 @@ TOOLS = [
     },
     {
         "name": "area52_upload",
-        "description": "Lädt direkt übergebenen Inhalt ('text' oder 'base64', max. 2 MiB) als Chat-Anhang nach Area52 hoch. Akzeptiert niemals lokale Dateipfade.",
+        "description": "Lädt direkt übergebenen Inhalt ('text' oder 'base64', max. 5 MiB) als Chat-Anhang nach Area52 hoch. Akzeptiert niemals lokale Dateipfade.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1622,7 +1622,7 @@ RESUME_DIR = pathlib.Path(os.environ.get("AREA52_RESUME_DIR") or
                           pathlib.Path.home() / ".local/state/area52/mcp")
 CHECKPOINT_FIELDS = ("name", "session_id", "resume_id", "cursor", "read_cursor",
                      "delivered_cursor", "last_wait_cursor", "last_wait_deliveries",
-                     "main_call", "client_digest", "superseded")
+                     "main_call", "client_digest", "superseded", "last_use")
 
 
 def state_path(actor):
@@ -1681,6 +1681,31 @@ def window_changed():
             "abgeloest": True}
 
 
+def mark_used(actor):
+    # Minutengenau, damit nicht jeder Aufruf den Wiederanlaufstand neu schreibt.
+    with STATE_LOCK:
+        if actor.lower() in SESSIONS:
+            SESSIONS[actor.lower()]["last_use"] = int(time.time() // 60) * 60
+
+
+def name_in_use(actor, cid, previous):
+    """Zweite Anmeldung auf einen benutzten Namen ablehnen, auch ohne Fensterkennung und nach MCP-Neustart."""
+    if not previous or previous.get("superseded"):
+        return None
+    if not 0 <= time.time() - (previous.get("last_use") or 0) < ACTIVE_CLIENT_LEASE_S + 60:
+        return None
+    if cid and previous.get("client_digest") == client_digest(cid):
+        return None
+    suggested = _suggest_next_free_name(actor, token=previous.get("token"))
+    return {
+        "error": f"Name '{actor}' wurde in den letzten zehn Minuten benutzt. Es ist nicht erkennbar, ob von diesem Fenster.",
+        "name_belegt": True,
+        "vorschlag_name": suggested,
+        "hinweis": (f"Neues Fenster: mit name='{suggested}' anmelden. Nur wenn du selbst vorher unter '{actor}' "
+                    "angemeldet warst, zum Beispiel vor einem Neustart deiner App: uebernehmen=true verwenden."),
+    }
+
+
 def resume_session(actor, key, cid, old):
     rec = old or load_checkpoint(actor, key)
     if not rec.get("resume_id"):
@@ -1731,11 +1756,19 @@ def dispatch_tool(name, fn, args, key, cid):
                     previous = load_checkpoint(actor, (args.get("relogin_key") or key or "").strip())
                 except (ValueError, OSError):
                     pass  # Explicit login still requires server-side key verification.
+            if not args.get("uebernehmen") and not args.get("ohne_schluessel"):
+                # Falscher Schlüssel: tool_join meldet das selbst, hier nichts über den Namen verraten.
+                known = get_session(actor)
+                if not known or not verify_client_key(actor, (args.get("relogin_key") or key or "").strip()):
+                    busy = name_in_use(actor, cid, previous)
+                    if busy:
+                        return busy, True
             result, error = fn(args, client_key=key)
             if not error:
                 with STATE_LOCK:
                     current = SESSIONS[actor.lower()]
                     current["client_digest"] = client_digest(cid)
+                    mark_used(actor)
                     if current["resume_id"]:
                         cmd = ["python3", str(pathlib.Path(__file__).with_name("area52_wait.py").resolve()),
                                "--name", current["name"], "--port", str(args.get("_mcp_port", 8085)),
@@ -1796,6 +1829,7 @@ def dispatch_tool(name, fn, args, key, cid):
                     restored = True
                     rec = get_session(actor)
                 stale = None
+                mark_used(actor)
                 if waiting and args.get("stand_abfragen"):
                     result = fn(args, client_key=key)
                     break
@@ -1833,6 +1867,7 @@ def dispatch_tool(name, fn, args, key, cid):
     if not result[1]:
         with gate:
             _renew_active_client(actor, cid)
+            mark_used(actor)
             try:
                 save_checkpoint(actor, key)
             except OSError:

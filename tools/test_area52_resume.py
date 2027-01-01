@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import socket
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -248,7 +249,7 @@ class Restart(unittest.TestCase):
         self.bridge()
         err = self.rpc("wait", cid="new", fail=True, timeout_s=5)
         self.assertIn("area52_join", err["error"])
-        joined = self.join(cid="new")
+        joined = self.join(cid="new", uebernehmen=True)
         self.assertEqual(joined["cursor"], start)
         self.assertIn(f"since={start}", joined["naechster_schritt"])
         for i in range(8):
@@ -256,6 +257,49 @@ class Restart(unittest.TestCase):
             msg = self.rpc("wait", cid="new", timeout_s=5, **args)["message"]
             self.assertEqual(msg["content"], str(i))
             start = msg["cursor"]
+
+    def second_window(self, first, second, restart=False):
+        sid = self.join(cid=first)["session_id"]
+        self.rpc("send", cid=first, text="before", room_id="room-1")
+        if restart:
+            self.stop(self.mcp)
+            self.bridge()
+        refused = self.join(cid=second, fail=True)
+        self.assertTrue(refused["name_belegt"])
+        self.assertNotEqual(refused["vorschlag_name"], "Anna")
+        self.rpc("send", cid=first, text="still here", room_id="room-1")
+        self.assertEqual(self.join(cid=second, uebernehmen=True)["session_id"], sid)
+
+    def test_second_window_cannot_take_name_in_use(self):
+        for first, second in (("A", "B"), ("A", ""), ("", "B"), ("", "")):
+            for restart in (False, True):
+                with self.subTest(first=first, second=second, restart=restart):
+                    self.join(uebernehmen=True)
+                    self.stop(self.mcp)
+                    shutil.rmtree(self.root + "/resume", ignore_errors=True)
+                    self.bridge()
+                    self.second_window(first, second, restart)
+
+    def test_same_window_rejoins_and_wrong_key_learns_nothing(self):
+        self.join(cid="A")
+        self.join(cid="A")
+        self.assertNotIn("name_belegt", self.join(cid="B", key="wrong-key-123456", fail=True))
+
+    def test_waiting_window_keeps_name(self):
+        self.join(cid="")
+        with concurrent.futures.ThreadPoolExecutor() as pool:
+            waiting = pool.submit(self.rpc, "wait", cid="", timeout_s=5)
+            time.sleep(1)
+            self.assertTrue(self.join(cid="B", fail=True)["name_belegt"])
+            self.assertEqual(waiting.result()["status"], "timeout")
+
+    def test_name_is_free_after_ten_minutes(self):
+        sys.path.insert(0, str(MCP.parent))
+        import area52_mcp as bridge
+        now = time.time()
+        self.assertTrue(bridge.name_in_use("Anna", "B", {"client_digest": "", "last_use": now - 300}))
+        self.assertIsNone(bridge.name_in_use("Anna", "B", {"client_digest": "", "last_use": now - 700}))
+        self.assertIsNone(bridge.name_in_use("Anna", "B", {"client_digest": ""}))
 
     def test_new_window_after_server_restart(self):
         initial = self.join()["cursor"]

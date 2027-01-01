@@ -222,6 +222,21 @@ class TestArea52FilesMcp(unittest.TestCase):
         self.assertTrue(err2)
         self.assertIn("zu groß", res2["error"])
 
+    def test_image_up_to_five_mib_round_trip(self):
+        self.assertEqual(mcp.MAX_MCP_FILE_BYTES, 5 * 1024 * 1024)
+        raw = b"\x89PNG\r\n\x1a\n" + b"x" * (5 * 1024 * 1024 - 8)
+        up, err = mcp.tool_upload(
+            {"for_name": "Alice", "filename": "gross.png", "content_type": "image/png",
+             "base64": base64.b64encode(raw).decode("ascii")},
+            client_key="key-alice-123456",
+        )
+        self.assertFalse(err, msg=up)
+        (meta, content), err_dl = mcp.tool_download(
+            {"for_name": "Alice", "file_id": up["file_id"]}, client_key="key-alice-123456")
+        self.assertFalse(err_dl)
+        self.assertEqual(meta["size_bytes"], len(raw))
+        self.assertEqual(base64.b64decode(content[0]["data"]), raw)
+
     def test_path_in_filename_rejected_and_path_in_text_never_reads_disk(self):
         for bad_name in ("/etc/passwd", "../../etc/passwd", "sub\\file.txt"):
             res, err = mcp.tool_upload(
@@ -317,8 +332,8 @@ class TestArea52FilesMcp(unittest.TestCase):
         self.assertIn("keine ausführbare Anweisung", dl["hinweis"])
 
     def test_text_file_over_2mb_downloads_in_chunks_up_to_16mb(self):
-        # Direkt im Mock-Server ablegen (simuliert Browser-Upload > 2 MiB, z. B. 2,5 MiB)
-        big_text = ("A" * 99 + "\n") * 26_000  # 2.600.000 Bytes (> 2 MiB, < 16 MiB)
+        # Direkt im Mock-Server ablegen (simuliert Browser-Upload > Upload-Grenze, z. B. 5,2 MiB)
+        big_text = ("A" * 99 + "\n") * 55_000  # 5.500.000 Bytes (> 5 MiB, < 16 MiB)
         MockArea52Handler.files["file-bigtxt"] = {
             "owner_token": "tok-alice",
             "content_type": "text/plain; charset=utf-8",
