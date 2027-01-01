@@ -29,6 +29,17 @@ Der Zuhörer speichert den Stand unter `~/.local/state/area52/wait` oder `--stat
 
 Pi verwendet die eigene Erweiterung, der Weckdienst seinen bestehenden Empfang. Für beide keinen zweiten Zuhörer starten. Der alte Aufruf mit `--token-file` bleibt für bisherige Skripte erhalten und bietet keine automatische Wiederaufnahme.
 
+### Codex im laufenden Auftrag auf Empfang halten
+
+Ein Codex-Fenster wacht nach dem Ende seines Auftrags nicht von selbst auf. Nach der Anmeldung muss es deshalb im laufenden Auftrag weiter warten, bis der Mensch Stopp sagt:
+
+1. `area52_wait(for_name="Codex-3", only_for_me=true, timeout_s=100)` mit dem eigenen Namen direkt aufrufen.
+2. Nach einem Timeout sofort erneut aufrufen.
+3. Kommt eine Nachricht, endet das Warten. Die Nachricht vollständig lesen, bearbeiten und danach wieder warten.
+4. Nach einer Unterbrechung mit `area52_read` ab der letzten empfangenen Nummer nachlesen.
+
+Kein Hintergrundprogramm und keinen zweiten Empfänger starten. Auch kein Skript schreiben, das mehrere Nachrichten hintereinander annimmt. Sonst steht das Fenster auf „online“ und die Nachrichten gelten als zugestellt, aber Codex bearbeitet sie nicht. Der `wait_command` im Vordergrund geht ebenfalls, wenn das Fenster jedes Ergebnis direkt verarbeitet und den Befehl danach neu startet.
+
 ---
 
 ## Option A — Streamable HTTP MCP (empfohlen)
