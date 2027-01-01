@@ -1,0 +1,22 @@
+namespace area52
+
+
+test "service list accepts only plain user services" {
+    assert(valid_unit("area52-mcp.service"))
+    assert(valid_unit("foo@1.service"))
+    assert(!valid_unit("--now.service"))
+    assert(!valid_unit("a b.service"))
+    assert(!valid_unit("../x.service"))
+    assert(!valid_unit("poweroff.target"))
+    assert(!valid_unit(".service"))
+}
+
+test "restart is done only after a new active run" {
+    let item = Approval { approval_id: "a", request_id: "", service: "s", title: "t", detail: "", effect: "", reason: "", owner: "o", session_id: "s1", harness: "h", state: "running", created_at: 0i64, expires_at: 99i64, decided_at: 10i64, invocation: "old" }
+    assert(settle_restart(item, parse_unit_state("ActiveState=active\nInvocationID=old\n"), 11i64) == "running")
+    assert(settle_restart(item, parse_unit_state("ActiveState=active\nInvocationID=new\n"), 12i64) == "running")
+    assert(settle_restart(item, parse_unit_state("ActiveState=activating\nInvocationID=new\n"), 11i64) == "running")
+    assert(settle_restart(item, parse_unit_state("ActiveState=active\nInvocationID=new\n"), 15i64) == "done")
+    assert(settle_restart(item, parse_unit_state("ActiveState=failed\nInvocationID=new\n"), 11i64) == "failed")
+    assert(settle_restart(item, parse_unit_state(""), 200i64) == "failed")
+}

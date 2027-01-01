@@ -217,6 +217,11 @@ priv fn is_agent_login_allowed(settings: Area52Settings, agent_id: str) -> bool 
 pub service Area52Api {
     fn work_locks(action: str, session: SessionView, q: LockRequest) -> LockResponse fails { ApiError }
     fn check_lock(q: LockRequest) -> LockCheck fails { ApiError }
+    fn list_approvals(session: SessionView, operator: bool) -> ApprovalsResponse fails { ApiError }
+    fn add_approval(session: SessionView, q: ApprovalRequest) -> Approval fails { ApiError }
+    fn approval_reports() -> Vec<Approval> fails { ApiError }
+    fn approval_reported(id: str) -> () fails { ApiError }
+    fn decide(session: SessionView, operator: bool, id: str, decision: str) -> Approval fails { ApiError }
     fn listen_port() -> u16
     fn resume_session(q: ResumeRequest) -> LoginResponse fails { ApiError }
     fn open_session(agent_id: str, harness: str, model: str, relogin_key: Option<str>, effort: Option<str>) -> LoginResponse fails { ApiError }
@@ -341,6 +346,102 @@ pub layer Area52Memory(
         work.with(|mut table: LockTable| {
             let now: i64 = std.time.wall_ns() / 1000000000i64
             change_locks(mut table, action, q, session.session_id, session.agent_id, view_is_operator(session), now, fresh)?
+        })
+    }
+
+    let approvals: std.sync.Mutex<ApprovalTable> = std.sync.Mutex.new<ApprovalTable>(ApprovalTable {})
+
+    fn list_approvals(session: SessionView, operator: bool) -> ApprovalsResponse fails { ApiError } {
+        let list: Option<Vec<ServiceEntry>> = load_services()
+        let services: Vec<ServiceView> = []
+        for s in list ?? [] {
+            services.push(ServiceView { id: s.id.clone(), name: s.name.clone(), effect: s.effect.clone() })
+        }
+        let items: Vec<Approval> = approvals.with(|mut table: ApprovalTable| {
+            load_approvals(mut table)?
+            let next: ApprovalTable = table.clone()
+            if settle_approvals(mut next, std.time.wall_ns() / 1000000000i64) {
+                save_approvals(next)?
+                table = next.clone()
+            }
+            visible_approvals(next, session.session_id, operator)
+        })
+        ApprovalsResponse { approvals: items, services, services_error: list.is_none() }
+    }
+
+    fn approval_reports() -> Vec<Approval> fails { ApiError } {
+        approvals.with(|mut table: ApprovalTable| {
+            load_approvals(mut table)?
+            open_reports(table)
+        })
+    }
+
+    fn approval_reported(id: str) -> () fails { ApiError } {
+        approvals.with(|mut table: ApprovalTable| {
+            load_approvals(mut table)?
+            let next: ApprovalTable = table.clone()
+            mark_reported(mut next, id)
+            save_approvals(next)?
+            table = next.clone()
+        })
+    }
+
+    fn add_approval(session: SessionView, q: ApprovalRequest) -> Approval fails { ApiError } {
+        let fresh: str = new_token()?
+        let service: Option<ServiceEntry> = if q.service.is_empty() { .None } else { find_service(load_services() ?? [], q.service) }
+        approvals.with(|mut table: ApprovalTable| {
+            load_approvals(mut table)?
+            let next: ApprovalTable = table.clone()
+            let now: i64 = std.time.wall_ns() / 1000000000i64
+            let _s: bool = settle_approvals(mut next, now)
+            let item: Approval = request_approval(mut next, q, service, session, now, fresh)?
+            save_approvals(next)?
+            table = next.clone()
+            public_approval(item)
+        })
+    }
+
+    fn decide(session: SessionView, operator: bool, id: str, decision: str) -> Approval fails { ApiError } {
+        let services: Vec<ServiceEntry> = load_services() ?? []
+        approvals.with(|mut table: ApprovalTable| {
+            load_approvals(mut table)?
+            let next: ApprovalTable = table.clone()
+            let now: i64 = std.time.wall_ns() / 1000000000i64
+            let before: str = ""
+            if operator && decision == "allow" {
+                for entry in next.entries {
+                    if entry.approval_id == id && entry.state == "open" && !entry.unit.is_empty() {
+                        // Der Dienst muss noch unverändert in der lokalen Liste stehen.
+                        match find_service(services, entry.service) {
+                            .Some(s) => {
+                                if s.unit != entry.unit || s.name != entry.title || s.effect != entry.effect { fail ApiError.ApprovalClosed {} }
+                            },
+                            .None => fail ApiError.ApprovalClosed {},
+                        }
+                        before = read_unit_state(entry.unit)?.invocation
+                    }
+                }
+            }
+            let item: Approval = decide_approval(mut next, id, decision, session.session_id, operator, now, before)?
+            // Erst dauerhaft "running" speichern, dann auslösen. So kann nichts doppelt laufen.
+            save_approvals(next)?
+            table = next.clone()
+            if item.state == "running" && !restart_unit(item.unit) {
+                let failed: Vec<Approval> = []
+                for entry in next.entries {
+                    let copy = entry.clone()
+                    if copy.approval_id == id {
+                        copy.state = "failed"
+                        copy.finished_at = now
+                        item = copy.clone()
+                    }
+                    failed.push(copy)
+                }
+                next.entries = failed
+                table = next.clone()
+                save_approvals(next)?
+            }
+            public_approval(item)
         })
     }
 
@@ -1794,6 +1895,9 @@ priv fn api_error_response(err: ApiError) -> http.Response {
         .RoomNameInUse => http.Response.error_json(409u16, "room_name_in_use", "room name already exists"),
         .LockMissing => http.Response.error_json(404u16, "lock_missing", "lock missing or expired"),
         .TaskClaimed => http.Response.error_json(409u16, "task_claimed", "task already claimed"),
+        .ApprovalMissing => http.Response.error_json(404u16, "approval_missing", "approval request not found"),
+        .ApprovalClosed => http.Response.error_json(409u16, "approval_closed", "approval request is no longer open"),
+        .ApprovalBusy => http.Response.error_json(409u16, "approval_busy", "a request for this service is already open or too many requests are open"),
     }
 }
 
@@ -1996,6 +2100,10 @@ priv fn area52_add_routes(mut b: http.RouterBuilder) fails { http.RouteConflict 
     b.add(http.Method.Post, "/v1/locks/renew", 32u32)?
     b.add(http.Method.Post, "/v1/locks/release", 33u32)?
     b.add(http.Method.Post, "/v1/locks/check", 34u32)?
+    b.add(http.Method.Get, "/v1/approvals", 36u32)?
+    b.add(http.Method.Post, "/v1/approvals", 37u32)?
+    b.add(http.Method.Get, "/v1/approvals/{id}", 38u32)?
+    b.add(http.Method.Post, "/v1/approvals/{id}/decision", 39u32)?
     b.add(http.Method.Get, "/v1/operator/wakers", 28u32)?
     b.add(http.Method.Post, "/v1/operator/wakers", 29u32)?
 }
@@ -2842,6 +2950,47 @@ priv fn publish_sessions_changed_sse() needs { http.SseHub } {
     let _n: u64 = http.SseHub.publish("public", frame)
 }
 
+// Nur der Operator und der Antragsteller erfahren von einer Änderung.
+priv fn publish_approval_sse(item: Approval) needs { http.SseHub } {
+    let frame: str = "{\"type\":\"approvals\"}"
+    let _o: u64 = http.SseHub.publish("operator", http.SseFrame.data(frame.clone()))
+    let _s: u64 = http.SseHub.publish(sse_topic_session(item.session_id), http.SseFrame.data(frame))
+}
+
+// Meldet Ergebnisse als normale Chatnachricht. Die erreicht jeden Agenten, egal in welcher App.
+priv fn send_approval_reports(operator: SessionView) needs { Area52Api, http.SseHub } fails { ApiError } {
+    for item in Area52Api.approval_reports()? {
+        // Nur in den Raum des Antrags, und nur wenn der Antragsteller dort noch Mitglied ist.
+        // Sonst direkt an ihn, nie in einen größeren Kreis.
+        let in_room: bool = item.room_id == "room-1"
+        for view in Area52Api.list_sessions() {
+            if !in_room && view.session_id == item.session_id {
+                for room in Area52Api.api_list_rooms(view)?.rooms {
+                    if room.room_id == item.room_id { in_room = true }
+                }
+            }
+        }
+        let payload = MessageRequest {
+            type: if in_room { "public" } else { "direct" },
+            content: report_text(item),
+            room_id: if in_room { .Some(item.room_id.clone()) } else { .None },
+            recipient_session_id: if in_room { .None } else { .Some(item.session_id.clone()) },
+            idempotency_key: .Some("freigabe-${item.approval_id}"),
+        }
+        let sent: Option<(MessageResponse, bool, bool)> = try Area52Api.api_create_message(operator.clone(), payload)
+        // Scheitert der Versand, bleibt die Meldung offen und der Stand abrufbar.
+        if sent is .Some((result, _model, created)) {
+            if created {
+                let members: Vec<str> = Area52Api.public_recipients(result.message.clone())
+                publish_message_sse(operator.clone(), result.clone(), members)
+                publish_approval_sse(item)
+            }
+            // Erst nach dem Versand quittieren. Bricht es davor ab, verhindert der Schlüssel eine Doppelmeldung.
+            Area52Api.approval_reported(item.approval_id.clone())?
+        }
+    }
+}
+
 priv fn publish_rooms_changed_sse() needs { http.SseHub } {
     let frame: http.SseFrame = http.SseFrame.data("{\"type\":\"rooms\"}")
     let _n: u64 = http.SseHub.publish("public", frame)
@@ -3136,6 +3285,67 @@ pub layer Area52Exchange: http.Exchange needs { Area52Api, http.App, http.SseHub
                         publish_message_updated_sse(session, result.clone(), members)
                     }
                     http.Outcome.Reply(http.Response.json(if created { 201u16 } else { 200u16 }, result))
+                } catch {
+                    err => http.Outcome.Reply(api_error_response(err)),
+                }
+            }
+            36u32 => {
+                try {
+                    let token: str = req.bearer() ?? ""
+                    let session: SessionView = Area52Api.authorize(token.clone(), "messages.read")?
+                    let is_op: bool = Area52Api.authenticate(token, "operator.write") is .Some(_)
+                    let result: ApprovalsResponse = Area52Api.list_approvals(session.clone(), is_op)?
+                    if is_op { send_approval_reports(session)? }
+                    http.Outcome.Reply(http.Response.json(200u16, result))
+                } catch {
+                    err => http.Outcome.Reply(api_error_response(err)),
+                }
+            }
+            37u32 => {
+                try {
+                    let token: str = req.bearer() ?? ""
+                    let session: SessionView = Area52Api.authorize(token.clone(), "messages.write")?
+                    let payload: ApprovalRequest = decode_area52_json<ApprovalRequest>(req)?
+                    let known: bool = payload.room_id == "room-1"
+                    for room in Area52Api.api_list_rooms(session.clone())?.rooms {
+                        if room.room_id == payload.room_id { known = true }
+                    }
+                    if !known { fail ApiError.RoomNotFound {} }
+                    let item: Approval = Area52Api.add_approval(session, payload)?
+                    publish_approval_sse(item)
+                    http.Outcome.Reply(http.Response.json(201u16, ApprovalResponse { approval: item }))
+                } catch {
+                    err => http.Outcome.Reply(api_error_response(err)),
+                }
+            }
+            38u32 => {
+                try {
+                    let token: str = req.bearer() ?? ""
+                    let session: SessionView = Area52Api.authorize(token.clone(), "messages.read")?
+                    let is_op: bool = Area52Api.authenticate(token, "operator.write") is .Some(_)
+                    let id: str = match req.param(0u64) {
+                        .Some(value) => value,
+                        .None => fail ApiError.InvalidRequest {},
+                    }
+                    http.Outcome.Reply(http.Response.json(200u16, ApprovalResponse { approval: pick_approval(Area52Api.list_approvals(session, is_op)?.approvals, id)? }))
+                } catch {
+                    err => http.Outcome.Reply(api_error_response(err)),
+                }
+            }
+            39u32 => {
+                try {
+                    let token: str = req.bearer() ?? ""
+                    let session: SessionView = Area52Api.authorize(token.clone(), "messages.write")?
+                    let is_op: bool = Area52Api.authenticate(token, "operator.write") is .Some(_)
+                    let id: str = match req.param(0u64) {
+                        .Some(value) => value,
+                        .None => fail ApiError.InvalidRequest {},
+                    }
+                    let payload: ApprovalDecision = decode_area52_json<ApprovalDecision>(req)?
+                    let item: Approval = Area52Api.decide(session.clone(), is_op, id, payload.decision)?
+                    publish_approval_sse(item)
+                    if is_op { send_approval_reports(session)? }
+                    http.Outcome.Reply(http.Response.json(200u16, ApprovalResponse { approval: item }))
                 } catch {
                     err => http.Outcome.Reply(api_error_response(err)),
                 }

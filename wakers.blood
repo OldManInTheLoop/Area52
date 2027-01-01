@@ -28,7 +28,7 @@ pub fn parse_waker(name: str, output: str) -> Option<WakerView> {
     .Some(WakerView { name: name.clone(), on: on || running, state })
 }
 
-priv fn systemctl(args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { ApiError } {
+pub fn systemctl(args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { ApiError } {
     let cmd: std.sys.Command = std.sys.command("systemctl")
     std.sys.arg(mut cmd, "--user")
     for a in args {

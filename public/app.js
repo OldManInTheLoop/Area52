@@ -1186,6 +1186,7 @@ function computeNeedsYouItems() {
             // Eine zitierte Antwort (z. B. aus einer anderen Karte) darf niemals zusätzlich eine andere Karte schließen.
             continue;
           }
+          if (lc.startsWith("**Automatische Meldung von Area52:** ")) continue; // automatische Ergebnismeldung, keine Antwort
           const replyKey = `${senderKey}:${later.message_id}`;
           if (consumedOpReplies.has(replyKey)) continue;
           const isDirectReply = later.type === "direct" && sessionMatchesAgent(sender, later.recipient_session_id, later.recipient_agent_id);
@@ -1277,6 +1278,85 @@ async function sendNeedsInlineReply(messageId) {
   }
 }
 
+// Freigaben: Agenten beantragen, der Operator entscheidet, der Server führt aus.
+const approvalUi = { items: [], servicesError: false, hidden: new Set(), busy: "", error: null, sig: "", timer: 0 };
+
+function visibleApprovals() {
+  if (state.role !== "operator") return [];
+  const now = Date.now() / 1000;
+  return approvalUi.items.filter((a) => a.state === "open" || a.state === "running"
+    || (a.service && ["done", "failed"].includes(a.state) && now - a.finished_at < 600 && !approvalUi.hidden.has(a.approval_id)));
+}
+
+async function loadApprovals(snapshot = authSnapshot()) {
+  clearTimeout(approvalUi.timer);
+  if (state.role !== "operator" || !authIsCurrent(snapshot) || !snapshot.token) return;
+  let next = 15000;
+  try {
+    const res = await api("/v1/approvals");
+    if (!authIsCurrent(snapshot)) return;
+    approvalUi.items = Array.isArray(res?.approvals) ? res.approvals : [];
+    approvalUi.servicesError = !!res?.services_error;
+    if (approvalUi.items.some((a) => a.state === "running")) next = 1500;
+  } catch (err) {
+    if (err?.status === 404) return; // älterer Server ohne Freigaben
+    if (approvalUi.items.some((a) => a.state === "running")) next = 1500;
+  }
+  renderNeedsYou();
+  clearTimeout(approvalUi.timer);
+  if (visibleApprovals().length) approvalUi.timer = setTimeout(loadApprovals, next);
+}
+
+async function decideApproval(id, decision) {
+  if (approvalUi.busy) return;
+  approvalUi.busy = id;
+  approvalUi.error = null;
+  renderNeedsYou();
+  try {
+    await api(`/v1/approvals/${encodeURIComponent(id)}/decision`, { method: "POST", json: { decision } });
+  } catch (err) {
+    approvalUi.error = { id, text: t(err?.status === 409 ? "approval_changed" : "approval_error") };
+  }
+  approvalUi.busy = "";
+  await loadApprovals();
+}
+
+function renderApprovals() {
+  const list = $("approvals-list");
+  const cards = visibleApprovals();
+  if (!list) return cards;
+  const now = Date.now() / 1000;
+  const html = (approvalUi.servicesError && cards.length ? `<p class="approval-note bad">${escapeHtml(t("approval_services_error"))}</p>` : "")
+    + cards.map((a) => {
+      const id = escapeHtml(a.approval_id);
+      const open = a.state === "open";
+      const off = approvalUi.busy ? "disabled" : "";
+      const line = open ? `${t("approval_by")} ${a.owner} · ${t("approval_left").replace("{n}", Math.max(1, Math.ceil((a.expires_at - now) / 60)))}` : t(`approval_${a.state}`);
+      const row = (label, text, cls = "") => text ? `<div class="approval-row ${cls}"><span>${escapeHtml(label)}</span><div>${escapeHtml(text)}</div></div>` : "";
+      return `
+    <section class="needs-card approval-card" data-approval="${id}">
+      <strong>${escapeHtml(a.service ? a.title : t("approval_app").replace("{app}", a.harness || a.owner))}</strong>
+      <span class="needs-card-kind ${a.state === "failed" ? "bad" : ""}">${escapeHtml(line)}</span>
+      ${open && !a.service ? row(t("approval_what").replace("{who}", a.owner), a.title) : ""}
+      ${open ? row(t("approval_detail"), a.detail, "code") : ""}
+      ${open && a.service ? row(t("approval_effect"), a.effect) + row(t("approval_work"), t("approval_work_unknown")) : ""}
+      ${open ? row(t("approval_reason").replace("{who}", a.owner), a.reason, "quote") : ""}
+      ${approvalUi.error?.id === a.approval_id ? `<p class="approval-note bad" role="alert">${escapeHtml(approvalUi.error.text)}</p>` : ""}
+      ${open ? `<div class="needs-card-acts">
+        <button type="button" class="btn-call" data-approval-act="allow" ${off}>${escapeHtml(a.service ? a.title : t("approval_allow"))}</button>
+        <button type="button" class="pill" data-approval-act="deny" ${off}>${escapeHtml(t("approval_deny"))}</button>
+      </div>` : a.state === "running" ? "" : `<div class="needs-card-acts"><button type="button" class="pill" data-approval-act="hide">${escapeHtml(t("approval_hide"))}</button></div>`}
+    </section>`;
+    }).join("");
+  if (html !== approvalUi.sig) {
+    approvalUi.sig = html;
+    const focus = list.contains(document.activeElement) ? [document.activeElement.closest("[data-approval]")?.dataset.approval, document.activeElement.dataset.approvalAct] : null;
+    list.innerHTML = html;
+    if (focus?.[0]) list.querySelector(`[data-approval="${CSS.escape(focus[0])}"] [data-approval-act="${focus[1]}"]`)?.focus();
+  }
+  return cards;
+}
+
 function renderNeedsYou() {
   const rail = $("needs-you-rail");
   const list = $("needs-you-list");
@@ -1299,8 +1379,10 @@ function renderNeedsYou() {
   }
 
   const items = computeNeedsYouItems();
-  document.querySelectorAll(".needs-count").forEach((el) => { el.textContent = String(items.length); });
-  const hasAny = items.length > 0;
+  const cards = renderApprovals();
+  const openCards = cards.filter((a) => a.state === "open").length;
+  document.querySelectorAll(".needs-count").forEach((el) => { el.textContent = String(items.length + openCards); });
+  const hasAny = items.length + cards.length > 0;
   shell.classList.toggle("has-needs", hasAny);
   rail.hidden = !hasAny;
   if (!hasAny) rail.classList.remove("open");
@@ -2072,7 +2154,7 @@ async function openChat() {
   $("login-overlay").hidden = true;
   $("app-shell").hidden = false;
   try {
-    await Promise.all([loadSessions(snapshot), loadRooms(snapshot), loadLocks(snapshot), loadMessages(snapshot)]);
+    await Promise.all([loadSessions(snapshot), loadRooms(snapshot), loadLocks(snapshot), loadMessages(snapshot), loadApprovals(snapshot)]);
   } catch (error) {
     if (!authIsCurrent(snapshot)) return;
     showLogin();
@@ -3793,6 +3875,24 @@ const I18N = {
     msg_more: "Ganze Nachricht zeigen",
     msg_less: "Einklappen",
     needs_you_title: "Wartet auf dich",
+    approval_by: "Beantragt von",
+    approval_left: "noch {n} Min. gültig",
+    approval_app: "Rückfrage aus {app}",
+    approval_what: "Das will {who} tun",
+    approval_detail: "Genauer Inhalt",
+    approval_effect: "Auswirkung",
+    approval_work: "Laufende Arbeit",
+    approval_work_unknown: "Status unbekannt. Ein Neustart kann laufende Arbeit unterbrechen.",
+    approval_reason: "Grund, geschrieben von {who}",
+    approval_allow: "Einmal erlauben",
+    approval_deny: "Ablehnen",
+    approval_hide: "Ausblenden",
+    approval_running: "Läuft …",
+    approval_done: "Erledigt. Der Dienst ist neu gestartet und aktiv. Ob der Agent wieder zuhört, siehst du in der Agentenliste.",
+    approval_failed: "Fehlgeschlagen. Bitte den Dienst prüfen.",
+    approval_changed: "Der Antrag oder der Dienst hat sich geändert. Es wurde nichts ausgelöst. Bitte neu beantragen lassen, falls die Karte offen bleibt.",
+    approval_error: "Das hat nicht geklappt. Es wurde nichts ausgelöst.",
+    approval_services_error: "Die Liste der Dienste ist ungültig. Bitte data/area52_services.json prüfen.",
     needs_you_short: "Wartet auf dich",
     needs_you_sub: "offen. Alles andere läuft ohne dich.",
     needs_kind_fail: "Fehler offen",
@@ -4041,6 +4141,24 @@ const I18N = {
     msg_more: "Show full message",
     msg_less: "Collapse",
     needs_you_title: "Needs you",
+    approval_by: "Requested by",
+    approval_left: "valid for {n} min",
+    approval_app: "Request from {app}",
+    approval_what: "What {who} wants to do",
+    approval_detail: "Exact content",
+    approval_effect: "Effect",
+    approval_work: "Work in progress",
+    approval_work_unknown: "Status unknown. A restart may interrupt ongoing work.",
+    approval_reason: "Reason, written by {who}",
+    approval_allow: "Allow once",
+    approval_deny: "Deny",
+    approval_hide: "Hide",
+    approval_running: "Running …",
+    approval_done: "Done. The service restarted and is active. The agent list shows whether the agent is listening.",
+    approval_failed: "Failed. Please check the service.",
+    approval_changed: "The request or the service has changed. Nothing was triggered. Ask for a new request if the card stays open.",
+    approval_error: "That did not work. Nothing was triggered.",
+    approval_services_error: "The service list is invalid. Please check data/area52_services.json.",
     needs_you_short: "Needs you",
     needs_you_sub: "open. Everything else runs without you.",
     needs_kind_fail: "Failed check",
@@ -4640,6 +4758,12 @@ async function handleEvent(event, snapshot) {
     await loadRooms(snapshot);
     return;
   }
+  // "ready" kommt nach jedem Verbinden. So geht kein Antrag aus der Lücke davor verloren.
+  if (event.type === "ready") void loadApprovals(snapshot);
+  if (event.type === "approvals") {
+    await loadApprovals(snapshot);
+    return;
+  }
   if (event.type === "locks" || event.type === "lock") {
     await loadLocks(snapshot);
     return;
@@ -4869,6 +4993,13 @@ $("approval-confirm")?.addEventListener("click", async () => {
   }
 });
 
+$("approvals-list")?.addEventListener("click", (e) => {
+  const act = e.target.closest?.("[data-approval-act]")?.dataset.approvalAct;
+  const id = e.target.closest?.("[data-approval]")?.dataset.approval;
+  if (!act || !id) return;
+  if (act === "hide") { approvalUi.hidden.add(id); renderNeedsYou(); }
+  else void decideApproval(id, act);
+});
 $("needs-you-toggle")?.addEventListener("click", () => {
   $("needs-you-rail")?.classList.toggle("open");
 });

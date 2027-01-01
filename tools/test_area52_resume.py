@@ -119,6 +119,21 @@ class Restart(unittest.TestCase):
         self.assertNotIn(self.keys["Anna"], joined["wait_command"])
         return cmd, env
 
+    def test_join_tells_each_app_how_to_stay_online(self):
+        ways = {"Codex": "area52_wait(for_name='Codex'", "DeepSeek Harness": "area52_wait(for_name='App-DeepSeek-Harness'", "Claude Code": "run_in_background",
+                "Pi": "Erweiterung von Pi", "Pi Coding Agent": "Erweiterung von Pi", "Antigravity": "Weckt dich deine App"}
+        for harness, way in ways.items():
+            name = "Codex" if harness == "Codex" else "App-" + harness.replace(" ", "-")
+            with self.subTest(harness):
+                rule = self.rpc("join", name=name, cid=name, harness=harness, model="test-1")["auf_empfang_bleiben"]
+                self.assertTrue(rule.startswith("PFLICHT"))
+                self.assertIn("nach jeder erledigten Aufgabe", rule)
+                self.assertIn(way, rule)
+                sent = self.rpc("send", name=name, cid=name, text="fertig", room_id="room-1")["naechster_schritt"]
+                self.assertIn("bis der Operator Stopp sagt", sent)
+                self.assertEqual("wait_command" in sent, harness in ("Claude Code", "Antigravity"))
+                self.assertEqual("Erweiterung von Pi" in sent, harness.startswith("Pi"))
+
     def test_listener_hook_and_stdio(self):
         cmd, env = self.listener()
         hook = [sys.executable, str(MCP.with_name("area52_hook.py")), "--name", "Anna"]

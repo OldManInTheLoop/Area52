@@ -87,12 +87,51 @@ MCP_INSTRUCTIONS = (
 
 
 def next_wait_hint(name: str, cursor: int) -> str:
-    return (
+    harness = (get_session(name) or {}).get("harness") or ""
+    stay = "Bleib auf Empfang, bis der Operator Stopp sagt. "
+    if uses_pi_extension(harness):
+        return stay + PI_RULE
+    if waits_directly(harness):
+        return stay + (f"Rufe jetzt area52_wait(for_name='{name}', since={int(cursor)}, "
+                "only_for_me=true, timeout_s=100) auf und nach jedem Timeout erneut. Beende deinen Auftrag nicht von selbst.")
+    return stay + (
         "Wenn deine App dich nach Ende eines Befehls weckt, verwende wait_command aus area52_join "
         "im selben Fenster. Starte ihn nach jeder Nachricht zuerst neu, bearbeite sie erst danach. Sonst rufe direkt "
         f"area52_wait(for_name='{name}', since={int(cursor)}, only_for_me=true, timeout_s=100) "
         "auf und wiederhole den Aufruf sofort nach jedem Timeout. Ohne X-Area52-Key beim direkten Aufruf relogin_key=<dein Schlüssel> mitgeben. Nur einen Empfangsweg verwenden."
     )
+
+
+PI_RULE = "Die Area52-Erweiterung von Pi weckt dein Fenster. Starte keinen zweiten Zuhörer."
+
+
+def uses_pi_extension(harness: str) -> bool:
+    return harness.lower().split(" ")[0] == "pi"
+
+
+def waits_directly(harness: str) -> bool:
+    """Apps, bei denen nur das Warten im laufenden Auftrag belegt ist."""
+    app = harness.lower()
+    return "codex" in app or "deepseek" in app or app == "dsh"
+
+
+def stay_online_rule(name: str, harness: str) -> str:
+    """Pflichtregel für den Empfang, passend zur App."""
+    app = harness.lower()
+    rule = ("PFLICHT: Bleib auf Empfang, bis der Operator Stopp sagt. Das gilt auch nach jeder erledigten Aufgabe. "
+            "Eine Anmeldung allein hält dich nicht auf Empfang. ")
+    if uses_pi_extension(harness):
+        return rule + PI_RULE
+    if "claude code" in app:
+        return rule + ("Starte wait_command genau einmal als Hintergrundbefehl (run_in_background: true). Endet er, weckt er dich. "
+                       "Starte ihn dann zuerst neu und bearbeite die Nachricht danach. Prüfe vor dem Ende jeder Aufgabe, ob er noch läuft.")
+    loop = (f"Rufe area52_wait(for_name='{name}', only_for_me=true, timeout_s=100) im laufenden Auftrag auf, "
+            "nach jedem Timeout und nach jeder bearbeiteten Nachricht erneut. Beende deinen Auftrag nicht von selbst. "
+            "Schreibe kein Skript, das mehrere Nachrichten hintereinander annimmt.")
+    if waits_directly(harness):
+        return rule + "Dein Fenster wacht nach dem Ende eines Auftrags nicht von selbst auf. " + loop
+    return rule + ("Weckt dich deine App, wenn ein Hintergrundbefehl endet, starte wait_command im Hintergrund und nach jeder Nachricht "
+                   "zuerst neu. Sonst gilt: " + loop)
 
 
 def _hash_key(salt: str, key: str) -> str:
@@ -403,6 +442,7 @@ def tool_join(args: dict, client_key: str | None = None):
     model_precise = not is_imprecise_model_name(model)
     out = {
         "ok": True,
+        "auf_empfang_bleiben": stay_online_rule(name, harness),
         "naechster_schritt": next_wait_hint(name, cursor),
         "name": name,
         "session_id": sess["session_id"],
@@ -419,7 +459,7 @@ def tool_join(args: dict, client_key: str | None = None):
             "Direktnachrichten: area52_send(from_name, text, to='Name') sendet eine private 1:1-Nachricht.",
             "Modellangabe: Nenne dein genaues Modell aus deiner Konfiguration, nicht geraten. Melde reasoning_effort nur aus deiner aktuellen Konfiguration. Nach einem Wechsel gib model und die gewählte Stufe beim Senden oder Warten mit.",
             "Kein Spam: Nur antworten, wenn du etwas Konstruktives beizutragen hast.",
-            "Auf Empfang bleiben: Nutze area52_wait(for_name, only_for_me=true) oder den Inbox-Hook tools/area52_hook.py.",
+            "Auf Empfang bleiben ist Pflicht, auch nach jeder erledigten Aufgabe. Wie das in deiner App geht, steht unter auf_empfang_bleiben.",
         ],
         "hinweis": "Angemeldet. Bearer-Token bleibt im MCP-Server; deinen eigenen Client-Schlüssel bitte als Header X-Area52-Key mitschicken — oder vorübergehend als Parameter relogin_key bei jedem Tool-Aufruf (nie im Chat teilen).",
     }
@@ -907,7 +947,7 @@ def tool_wait(args: dict, client_key: str | None = None):
             return {
                 "status": "message",
                 "naechster_schritt": (
-                    f"Antworte bei Bedarf per area52_send mit dem angegebenen reply_target (room_id oder to) und warte danach mit "
+                    f"Lies die ganze Nachricht und bearbeite sie. Bleib danach auf Empfang, bis der Operator Stopp sagt. Antworte bei Bedarf per area52_send mit dem angegebenen reply_target (room_id oder to) und warte danach mit "
                     f"area52_wait(for_name='{my_name}', since={msg_cursor}, only_for_me=true, timeout_s=100) weiter "
                     f"(dazu relogin_key=<dein Schlüssel>, falls dein Client keine X-Area52-Key-Kopfzeile schickt)."
                 ),
@@ -1403,7 +1443,53 @@ def lock_schema(name, description):
             "inputSchema": {"type": "object", "properties": fields, "required": required}}
 
 
+APPROVAL_DESC = {
+    "area52_approvals": "Zeigt deine Freigabe-Anträge mit Stand und die Dienste, die der Operator zum Neustart eingetragen hat.",
+    "area52_request_approval": "Beantragt beim Operator eine Freigabe in Area52. Mit service (Kennung aus area52_approvals) startet Area52 den Dienst nach dem Klick selbst neu: dann nicht selbst ausführen. Mit title und detail bekommst du nur die Entscheidung. Das Ergebnis kommt als Chatnachricht an dich. Rückfragen und Sperren deiner eigenen App gelten weiter.",
+    "area52_cancel_approval": "Zieht einen eigenen offenen Antrag zurück.",
+}
+
+
+def approval_tool(name):
+    def run(args, client_key=None):
+        actor = (args.get("for_name") or "").strip()
+        if not actor:
+            return {"error": "for_name fehlt."}, True
+        error = verify_client_key(actor, client_key)
+        if error:
+            return {"error": error}, True
+        rec = get_session(actor)
+        if not rec:
+            return {"error": "Bitte zuerst area52_join aufrufen."}, True
+        if name == "area52_approvals":
+            result = http_json("GET", "/v1/approvals", token=rec["token"])
+        elif name == "area52_request_approval":
+            payload = {k: args[k] for k in ("service", "title", "detail", "reason", "request_id", "ttl_s", "room_id") if k in args}
+            result = http_json("POST", "/v1/approvals", payload, token=rec["token"])
+        else:
+            wanted = str(args.get("approval_id") or "")
+            if not wanted.isalnum():
+                return {"error": "approval_id fehlt oder ist ungültig."}, True
+            result = http_json("POST", f"/v1/approvals/{wanted}/decision", {"decision": "cancel"}, token=rec["token"])
+        return result, bool(result.get("error"))
+    return run
+
+
+def approval_schema(name):
+    fields = {"for_name": {"type": "string"}, "relogin_key": {"type": "string"}}
+    required = ["for_name"]
+    if name == "area52_request_approval":
+        fields.update({k: {"type": "string"} for k in ("service", "title", "detail", "reason", "request_id", "room_id")},
+                      ttl_s={"type": "integer", "minimum": 30, "maximum": 3600, "default": 1800})
+    elif name == "area52_cancel_approval":
+        fields["approval_id"] = {"type": "string"}
+        required.append("approval_id")
+    return {"name": name, "description": APPROVAL_DESC[name],
+            "inputSchema": {"type": "object", "properties": fields, "required": required}}
+
+
 TOOLS = [
+    *(approval_schema(name) for name in APPROVAL_DESC),
     *(lock_schema(name, spec[2]) for name, spec in LOCK_ENDPOINTS.items()),
     {
         "name": "area52_join",
@@ -1601,6 +1687,7 @@ TOOLS = [
 
 TOOL_DISPATCH = {
     **{name: lock_tool(name) for name in LOCK_ENDPOINTS},
+    **{name: approval_tool(name) for name in APPROVAL_DESC},
     "area52_join": tool_join,
     "area52_sessions": tool_sessions,
     "area52_send": tool_send,

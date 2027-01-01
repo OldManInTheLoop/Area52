@@ -1,0 +1,365 @@
+namespace area52
+
+// Freigaben: Ein Agent beantragt, nur der Operator entscheidet.
+// - Ohne service bleibt es eine Entscheidung, auf die der Antragsteller wartet.
+// - Mit service startet Area52 genau einen Dienst aus der lokalen Liste neu.
+// Aus dem Netz kommt dafür nur eine Kennung, nie ein Befehl oder Dienstname.
+
+const SERVICES_PATH: str = "data/area52_services.json"
+const APPROVALS_PATH: str = "data/area52_approvals.json"
+
+@derive(std.Json)
+pub struct ServiceEntry { pub id: str, pub name: str, pub unit: str, pub effect: str = "" }
+
+@derive(std.Json)
+pub struct ServiceList { pub services: Vec<ServiceEntry> = [] }
+
+@derive(std.Json)
+pub struct ServiceView { pub id: str, pub name: str, pub effect: str }
+
+@derive(std.Json)
+pub struct ApprovalRequest {
+    pub service: str = "",
+    pub title: str = "",
+    pub detail: str = "",
+    pub reason: str = "",
+    pub request_id: str = "",
+    pub ttl_s: i64 = 1800i64,
+    // Ergebnis als Chatnachricht melden. Wartet eine App selbst auf die Antwort: false.
+    pub notify: bool = true,
+    pub room_id: str = "room-1",
+}
+
+@derive(std.Json)
+pub struct ApprovalDecision { pub decision: str }
+
+@derive(std.Json)
+pub struct Approval {
+    pub approval_id: str,
+    pub request_id: str,
+    pub service: str,
+    pub title: str,
+    pub detail: str,
+    pub effect: str,
+    pub reason: str,
+    pub owner: str,
+    pub session_id: str,
+    pub harness: str,
+    pub state: str,
+    pub created_at: i64,
+    pub expires_at: i64,
+    pub decided_at: i64 = 0i64,
+    pub finished_at: i64 = 0i64,
+    pub unit: str = "",
+    pub invocation: str = "",
+    pub notify: bool = false,
+    pub reported: bool = false,
+    pub room_id: str = "room-1",
+}
+
+@derive(std.Json)
+pub struct ApprovalTable { pub entries: Vec<Approval> = [], pub loaded: bool = false }
+
+@derive(std.Json)
+pub struct ApprovalsResponse {
+    pub approvals: Vec<Approval>,
+    pub services: Vec<ServiceView> = [],
+    pub services_error: bool = false,
+}
+
+@derive(std.Json)
+pub struct ApprovalResponse { pub approval: Approval }
+
+pub struct UnitState { pub active: str, pub invocation: str }
+
+pub fn valid_unit(unit: str) -> bool {
+    if !unit.ends_with(".service") || unit.len() <= 8u64 || unit.len() > 128u64 || unit.starts_with("-") || unit.starts_with(".") {
+        return false
+    }
+    for b in std.bytes.of_str(unit) {
+        let letter: bool = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        let digit: bool = b >= 48u8 && b <= 57u8
+        if !letter && !digit && b != 45u8 && b != 46u8 && b != 64u8 && b != 95u8 { return false }
+    }
+    true
+}
+
+pub fn decode_services(text: str) -> Vec<ServiceEntry> fails { std.json.Bad, ApiError } {
+    let list: ServiceList = std.json.decode<ServiceList>(text)?
+    let ids: Vec<str> = []
+    for s in list.services {
+        if s.id.is_empty() || s.name.trim().is_empty() || s.name.len() > 80u64 || s.effect.len() > 400u64 ||
+            !valid_unit(s.unit) || ids.contains(s.id) {
+            fail ApiError.InvalidRequest {}
+        }
+        ids.push(s.id.clone())
+    }
+    list.services
+}
+
+// None = Datei vorhanden, aber ungültig. Dann gibt es keine Dienste und einen Hinweis.
+pub fn load_services() -> Option<Vec<ServiceEntry>> needs { std.sys.Fs } {
+    try {
+        if !std.sys.Fs.exists(SERVICES_PATH)? { return .Some([]) }
+        decode_services(std.sys.Fs.read_text(SERVICES_PATH)?)?
+    }
+}
+
+pub fn find_service(list: Vec<ServiceEntry>, id: str) -> Option<ServiceEntry> {
+    for s in list {
+        if s.id == id { return .Some(s.clone()) }
+    }
+    .None
+}
+
+priv fn open_state(state: str) -> bool { state == "open" || state == "running" }
+
+// Setzt abgelaufene Anträge zurück und hält höchstens 100 erledigte Einträge.
+pub fn expire_approvals(mut table: ApprovalTable, now: i64) -> bool {
+    let changed: bool = false
+    let closed: u64 = 0u64
+    let next: Vec<Approval> = []
+    for entry in table.entries {
+        let item = entry.clone()
+        if item.state == "open" && item.expires_at <= now {
+            item.state = "expired"
+            item.finished_at = now
+            changed = true
+        }
+        if !open_state(item.state) { closed += 1u64 }
+        next.push(item)
+    }
+    let skip: u64 = if closed > 100u64 { closed - 100u64 } else { 0u64 }
+    let kept: Vec<Approval> = []
+    for item in next {
+        if skip > 0u64 && !open_state(item.state) {
+            skip -= 1u64
+            changed = true
+        } else {
+            kept.push(item.clone())
+        }
+    }
+    table.entries = kept
+    changed
+}
+
+pub fn request_approval(
+    mut table: ApprovalTable, q: ApprovalRequest, service: Option<ServiceEntry>,
+    session: SessionView, now: i64, fresh: str,
+) -> Approval fails { ApiError } {
+    let _e: bool = expire_approvals(mut table, now)
+    if q.ttl_s < 30i64 || q.ttl_s > 3600i64 || q.title.len() > 200u64 || q.detail.len() > 8000u64 ||
+        q.reason.len() > 1000u64 || q.request_id.len() > 128u64 || fresh.is_empty() {
+        fail ApiError.InvalidRequest {}
+    }
+    let title: str = q.title.trim()
+    let effect: str = ""
+    let unit: str = ""
+    if !q.service.is_empty() {
+        match service {
+            .Some(s) => {
+                // Name und Auswirkung stammen aus der lokalen Liste, nicht vom Agenten.
+                if !title.is_empty() || !q.detail.is_empty() { fail ApiError.InvalidRequest {} }
+                title = s.name.clone()
+                effect = s.effect.clone()
+                unit = s.unit.clone()
+            },
+            .None => fail ApiError.InvalidRequest {},
+        }
+    } else if title.is_empty() {
+        fail ApiError.InvalidRequest {}
+    }
+    let mine: u64 = 0u64
+    for entry in table.entries {
+        if entry.session_id == session.session_id {
+            if !q.request_id.is_empty() && entry.request_id == q.request_id {
+                let same: bool = entry.service == q.service && entry.reason == q.reason.trim() && entry.room_id == q.room_id &&
+                    entry.notify == q.notify && entry.expires_at - entry.created_at == q.ttl_s && (!q.service.is_empty() || (entry.title == title && entry.detail == q.detail))
+                if !same { fail ApiError.IdempotencyConflict {} }
+                return entry.clone()
+            }
+            if open_state(entry.state) { mine += 1u64 }
+        }
+        if !unit.is_empty() && entry.unit == unit && open_state(entry.state) { fail ApiError.ApprovalBusy {} }
+    }
+    if mine >= 20u64 { fail ApiError.ApprovalBusy {} }
+    let item = Approval {
+        approval_id: fresh.clone(), request_id: q.request_id.clone(), service: q.service.clone(),
+        title, detail: q.detail.clone(), effect, reason: q.reason.trim(), owner: session.agent_id.clone(),
+        session_id: session.session_id.clone(), harness: session.harness.clone(), state: "open",
+        created_at: now, expires_at: now + q.ttl_s, unit, notify: q.notify, room_id: q.room_id.clone(),
+    }
+    table.entries.push(item.clone())
+    item
+}
+
+// Nur ein offener Antrag lässt sich entscheiden. Der zweite Klick scheitert hier.
+pub fn decide_approval(
+    mut table: ApprovalTable, id: str, decision: str, session_id: str, operator: bool, now: i64, invocation: str,
+) -> Approval fails { ApiError } {
+    let _e: bool = expire_approvals(mut table, now)
+    let next: Vec<Approval> = []
+    let hit: Option<Approval> = .None
+    for entry in table.entries {
+        let item = entry.clone()
+        if item.approval_id == id {
+            if !operator && item.session_id != session_id { fail ApiError.Forbidden {} }
+            if decision == "cancel" {
+                if operator { fail ApiError.Forbidden {} }
+            } else if decision == "allow" || decision == "deny" {
+                if !operator { fail ApiError.Forbidden {} }
+            } else {
+                fail ApiError.InvalidRequest {}
+            }
+            if item.state != "open" { fail ApiError.ApprovalClosed {} }
+            item.decided_at = now
+            if decision == "allow" && !item.unit.is_empty() {
+                item.state = "running"
+                item.invocation = invocation.clone()
+            } else {
+                item.state = if decision == "allow" { "allowed" } else if decision == "deny" { "denied" } else { "cancelled" }
+                item.finished_at = now
+            }
+            hit = .Some(item.clone())
+        }
+        next.push(item)
+    }
+    match hit {
+        .Some(item) => {
+            table.entries = next
+            item
+        },
+        .None => fail ApiError.ApprovalMissing {},
+    }
+}
+
+// Ein laufender Neustart gilt erst als fertig, wenn systemd einen neuen, aktiven Lauf meldet.
+// Nach einem Absturz von Area52 wird so nur der Zustand geprüft, nie etwas wiederholt.
+pub fn settle_restart(item: Approval, unit: UnitState, now: i64) -> str {
+    // Fünf Sekunden Abstand, damit ein Dienst, der sofort wieder abstürzt, nicht als erledigt gilt.
+    if unit.active == "active" && !unit.invocation.is_empty() && unit.invocation != item.invocation {
+        return if now - item.decided_at >= 5i64 { "done" } else { "running" }
+    }
+    if unit.active == "failed" || now - item.decided_at > 90i64 { return "failed" }
+    "running"
+}
+
+pub fn parse_unit_state(output: str) -> UnitState {
+    let active: str = ""
+    let invocation: str = ""
+    for line in output.split("\n") {
+        if line.starts_with("ActiveState=") { active = line[12u64..line.len()].trim() }
+        if line.starts_with("InvocationID=") { invocation = line[13u64..line.len()].trim() }
+    }
+    UnitState { active, invocation }
+}
+
+pub fn read_unit_state(unit: str) -> UnitState needs { std.sys.Process } fails { ApiError } {
+    let out: std.sys.Output = systemctl(["show", unit.clone(), "-p", "ActiveState,InvocationID"])?
+    parse_unit_state(out.stdout)
+}
+
+// false = systemd hat den Auftrag nicht angenommen.
+pub fn restart_unit(unit: str) -> bool needs { std.sys.Process } {
+    let sent: Option<std.sys.Output> = try systemctl(["--no-block", "restart", unit.clone()])
+    sent.is_some()
+}
+
+// Prüft laufende Neustarts. Ist der Zustand gerade nicht lesbar, bleibt es bei "running".
+pub fn settle_approvals(mut table: ApprovalTable, now: i64) -> bool needs { std.sys.Process } {
+    let changed: bool = expire_approvals(mut table, now)
+    let next: Vec<Approval> = []
+    for entry in table.entries {
+        let item = entry.clone()
+        if item.state == "running" {
+            let read: Option<UnitState> = try read_unit_state(item.unit)
+            let unit: UnitState = read ?? UnitState { active: "", invocation: "" }
+            let state: str = settle_restart(item, unit, now)
+            if state != "running" {
+                item.state = state
+                item.finished_at = now
+                changed = true
+            }
+        }
+        next.push(item)
+    }
+    table.entries = next
+    changed
+}
+
+pub fn visible_approvals(table: ApprovalTable, session_id: str, operator: bool) -> Vec<Approval> {
+    let out: Vec<Approval> = []
+    for entry in table.entries {
+        if operator || entry.session_id == session_id { out.push(public_approval(entry)) }
+    }
+    out
+}
+
+pub fn public_approval(entry: Approval) -> Approval {
+    let item = entry.clone()
+    item.unit = ""
+    item.invocation = ""
+    item
+}
+
+pub fn load_approvals(mut table: ApprovalTable) -> () needs { std.sys.Fs } fails { ApiError } {
+    if table.loaded { return () }
+    try {
+        if std.sys.Fs.exists(APPROVALS_PATH)? {
+            let saved: ApprovalTable = std.json.decode<ApprovalTable>(std.sys.Fs.read_text(APPROVALS_PATH)?)?
+            table.entries = saved.entries
+        }
+    } catch {
+        _ => fail ApiError.Persistence {},
+    }
+    table.loaded = true
+}
+
+pub fn save_approvals(table: ApprovalTable) -> () needs { std.sys.Fs } fails { ApiError } {
+    try {
+        write_atomic_bytes(APPROVALS_PATH, std.bytes.of_str(std.json.encode(table)))?
+    } catch {
+        _ => fail ApiError.Persistence {},
+    }
+}
+
+pub fn pick_approval(items: Vec<Approval>, id: str) -> Approval fails { ApiError } {
+    for item in items {
+        if item.approval_id == id { return item.clone() }
+    }
+    fail ApiError.ApprovalMissing {}
+}
+
+// Ergebnisse, die noch niemand im Chat gemeldet hat.
+pub fn open_reports(table: ApprovalTable) -> Vec<Approval> {
+    let out: Vec<Approval> = []
+    for entry in table.entries {
+        if entry.notify && !entry.reported && !open_state(entry.state) && entry.state != "cancelled" {
+            out.push(public_approval(entry))
+        }
+    }
+    out
+}
+
+pub fn mark_reported(mut table: ApprovalTable, id: str) {
+    let next: Vec<Approval> = []
+    for entry in table.entries {
+        let item = entry.clone()
+        if item.approval_id == id { item.reported = true }
+        next.push(item)
+    }
+    table.entries = next
+}
+
+// Erscheint unter dem Namen des Operators. Deshalb nur feste Sätze und Namen aus der
+// lokalen Liste, nie Titel oder Grund des Agenten.
+pub fn report_text(item: Approval) -> str {
+    let code: str = item.approval_id[0u64..8u64]
+    let what: str = if item.service.is_empty() { "Deine Anfrage" } else { "„${item.title}“" }
+    let result: str = if item.state == "done" { "ist erledigt. Der Dienst ist neu gestartet und aktiv." }
+        else if item.state == "failed" { "ist fehlgeschlagen. Bitte den Dienst prüfen und nicht blind wiederholen." }
+        else if item.state == "allowed" { "ist einmalig erlaubt." }
+        else if item.state == "denied" { "ist abgelehnt." }
+        else { "ist abgelaufen. Es wurde nichts ausgeführt." }
+    "**Automatische Meldung von Area52:** @${item.owner} $what (Kennung $code) $result"
+}

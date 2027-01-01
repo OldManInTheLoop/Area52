@@ -149,8 +149,9 @@ with tempfile.TemporaryDirectory() as td:
         os.environ.pop("AREA52_KEY_FILE", None)
 
 # Jedes der 16 MCP-Tools in tools/list deklariert relogin_key im inputSchema + initialize instructions + timeout_s 100
-assert len(mcp.TOOLS) == 16
+assert len(mcp.TOOLS) == 19
 assert {tool["name"] for tool in mcp.TOOLS} == set(mcp.TOOL_DISPATCH)
+assert {"area52_approvals", "area52_request_approval", "area52_cancel_approval"} <= set(mcp.TOOL_DISPATCH)
 assert {"area52_lock", "area52_locks", "area52_renew", "area52_unlock"} <= set(mcp.TOOL_DISPATCH)
 assert "mcp__area52__area52_download" in relay.ALLOWED_RELAY_TOOLS
 assert "mcp__area52__area52_upload" in relay.ALLOWED_RELAY_TOOLS
