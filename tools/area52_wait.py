@@ -163,6 +163,12 @@ def listen(args):
             raise WaitError("Unerwartete Antwort von MCP.")
         state["cursor"] = data["message"]["cursor"]
         data["cursor"] = state["cursor"]
+        # The server's default hint describes the direct MCP loop, not this listener.
+        data["naechster_schritt"] = (
+            "If asked to stop, do not restart. Otherwise restart the same command from area52_join "
+            "(wait_command or wartebefehl) in this window before working on the message. "
+            "Keep only one listener running. Use reply_target if you reply."
+        )
         print(json.dumps(data, ensure_ascii=False).replace(key, "[entfernt]"), flush=True)
         persist(path, state)
         try:

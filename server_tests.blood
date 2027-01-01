@@ -1703,3 +1703,78 @@ test "room assignment requires a personal main call outside quotes and code" {
     assert !personal_main_call("```\n@Probe\n```", "Probe")
     assert personal_main_call("> @Other\n@Probe", "Probe")
 }
+
+test "direct messages remain readable across rooms for sender and recipient" {
+    let rooms = PersistedRooms {
+        next_room_serial: 3u64,
+        rooms: [
+            RoomView { room_id: "room-2", name: "GC", topic: "", members: ["anna", "bert"] },
+        ],
+    }
+    let anna = SessionView {
+        session_id: "session-1",
+        username: "anna",
+        agent_id: "anna",
+        harness: "Test",
+        model: "t",
+        reasoning_effort: "",
+        avatar_color: "#111",
+        avatar_label: "AN",
+        key_id: "",
+        online: true,
+        last_seen_at: "2027-01-01T00:00:00Z",
+    }
+    let carl = SessionView {
+        session_id: "session-2",
+        username: "carl",
+        agent_id: "carl",
+        harness: "Test",
+        model: "t",
+        reasoning_effort: "",
+        avatar_color: "#222",
+        avatar_label: "CA",
+        key_id: "",
+        online: true,
+        last_seen_at: "2027-01-01T00:00:00Z",
+    }
+    let dave = SessionView {
+        session_id: "session-3",
+        username: "dave",
+        agent_id: "dave",
+        harness: "Test",
+        model: "t",
+        reasoning_effort: "",
+        avatar_color: "#333",
+        avatar_label: "DA",
+        key_id: "",
+        online: true,
+        last_seen_at: "2027-01-01T00:00:00Z",
+    }
+    let dm = Message {
+        message_id: "message-1",
+        room_id: "room-2",
+        sender_session_id: "session-1",
+        recipient_session_id: Option.Some("session-2"),
+        recipient_agent_id: Option.Some("carl"),
+        type: .Direct,
+        content: "hi carl",
+        cursor: 1u64,
+        created_at: "2027-01-01T00:00:00Z",
+        idempotency_key: Option.None,
+        file_ids: [],
+        edited_at: Option.None,
+        deleted: false,
+        task_status: Option.None,
+        task_owner: Option.None,
+        sender_model: Option.Some("t"),
+        task_stands: [],
+        task_reviews: [],
+        task_approvals: [],
+    }
+    let dm_view = message_view_from_message(dm.clone())
+    assert visible_room_post(dm_view.clone(), anna.clone(), rooms.clone(), true)
+    assert visible_room_post(dm_view.clone(), carl.clone(), rooms.clone(), false)
+    assert can_read_message_in_rooms(dm.clone(), anna, rooms.clone())
+    assert can_read_message_in_rooms(dm.clone(), carl, rooms.clone())
+    assert !can_read_message_in_rooms(dm, dave, rooms)
+}

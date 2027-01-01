@@ -1872,7 +1872,29 @@ function applyMentionPick(idx) {
   autoResizeTextarea(box);
 }
 
+// Die Anmeldung gilt für diesen Tab und übersteht ein Neuladen.
+const AUTH_KEY = "area52.auth";
+
+function saveAuth() {
+  const { token, role, session } = state;
+  try { sessionStorage.setItem(AUTH_KEY, JSON.stringify({ token, role, session })); } catch { /* ignore */ }
+}
+
+function loadAuth() {
+  try {
+    const { token, role, session } = JSON.parse(sessionStorage.getItem(AUTH_KEY) || "{}");
+    if (typeof token === "string" && token && (role === "operator" || role === "agent") &&
+        typeof session?.session_id === "string") return { token, role, session };
+  } catch { /* Storage may be blocked or contain invalid JSON. */ }
+  return null;
+}
+
+function clearAuth() {
+  try { sessionStorage.removeItem(AUTH_KEY); } catch { /* ignore */ }
+}
+
 function resetLocalState() {
+  clearAuth();
   clearTimeout(searchTimer);
   state.generation += 1;
   state.token = null;
@@ -2031,33 +2053,47 @@ async function login(event, role) {
     if (!authIsCurrent(snapshot)) return;
     if (!result || !result.token) throw new Error("Anmeldung ohne Token.");
     if (role === "operator") $("operator-code").value = "";
-    state.token = result.token;
-    snapshot.token = result.token;
-    state.session = result.session || result.operator || null;
-    state.role = role;
-    $("open-settings").hidden = role !== "operator";
-    $("new-room-btn").hidden = role !== "operator";
-    $("login-overlay").hidden = true;
-    $("app-shell").hidden = false;
-    await Promise.all([loadSessions(snapshot), loadRooms(snapshot), loadLocks(snapshot), loadMessages(snapshot)]);
-    if (!authIsCurrent(snapshot)) return;
-    void startEvents(snapshot);
-    $("message-content").focus();
+    Object.assign(state, { token: result.token, role, session: result.session || result.operator || null });
+    saveAuth();
   } catch (error) {
     if (!authIsCurrent(snapshot)) return;
     resetLocalState();
     setStatus("login-status", error.message, true);
+    return;
   }
+  await openChat();
 }
 
-$("operator-login-form").addEventListener("submit", (e) => login(e, "operator"));
-$("agent-login-form").addEventListener("submit", (e) => login(e, "agent"));
-$("logout-btn").addEventListener("click", () => {
+async function openChat() {
+  const snapshot = authSnapshot();
+  const isOperator = state.role === "operator";
+  $("open-settings").hidden = !isOperator;
+  $("new-room-btn").hidden = !isOperator;
+  $("login-overlay").hidden = true;
+  $("app-shell").hidden = false;
+  try {
+    await Promise.all([loadSessions(snapshot), loadRooms(snapshot), loadLocks(snapshot), loadMessages(snapshot)]);
+  } catch (error) {
+    if (!authIsCurrent(snapshot)) return;
+    showLogin();
+    setStatus("login-status", error.status === 401 ? t("login_expired") : error.message, true);
+    return;
+  }
+  if (!authIsCurrent(snapshot)) return;
+  void startEvents(snapshot);
+  $("message-content").focus();
+}
+
+function showLogin() {
   resetLocalState();
   $("app-shell").hidden = true;
   $("login-overlay").hidden = false;
   void refreshOperatorStatus();
-});
+}
+
+$("operator-login-form").addEventListener("submit", (e) => login(e, "operator"));
+$("agent-login-form").addEventListener("submit", (e) => login(e, "agent"));
+$("logout-btn").addEventListener("click", showLogin);
 
 async function loadSessions(snapshot = authSnapshot()) {
   if (!authIsCurrent(snapshot) || !snapshot.token) return;
@@ -2273,22 +2309,25 @@ function unreadCountForOfflineSession(session) {
   return unread;
 }
 
+// A DM can carry a room for delivery, but belongs only in Direct.
+// Operators can inspect agent exchanges under either participant.
+function messageInChat(m, chatId) {
+  if (m.type === "direct") {
+    return !isRoomChat(chatId) && !!chatId &&
+      (m.sender_session_id === chatId || m.recipient_session_id === chatId);
+  }
+  return isRoomChat(chatId) && (m.room_id || "room-1") === (chatId === "room" ? "room-1" : chatId);
+}
+
 function lastMessageFor(chatId) {
-  const list = state.messages.filter((m) => {
-    if (chatId === "room") return m.type !== "direct" && (m.room_id || "room-1") === "room-1";
-    if (String(chatId).startsWith("room-")) return m.room_id === chatId;
-    return m.type === "direct" && (m.sender_session_id === chatId || m.recipient_session_id === chatId);
-  });
-  return list.length ? list[list.length - 1] : null;
+  return state.messages.findLast(m => messageInChat(m, chatId)) || null;
 }
 
 function findMatchingMessage(chatId, q) {
   if (!q) return null;
   for (let i = state.messages.length - 1; i >= 0; i--) {
     const m = state.messages[i];
-    if (chatId === "room" && (m.room_id || "room-1") !== "room-1") continue;
-    if (String(chatId).startsWith("room-") && m.room_id !== chatId) continue;
-    if (!isRoomChat(chatId) && !(m.type === "direct" && (m.sender_session_id === chatId || m.recipient_session_id === chatId))) continue;
+    if (!messageInChat(m, chatId)) continue;
     const sender = byId(m.sender_session_id);
     if (`${m.content} ${displayName(sender)} ${messageSenderTag(m, sender)} ${m.sender_model || ""}`.toLowerCase().includes(q)) return m;
   }
@@ -2578,10 +2617,7 @@ function renderChatHeader() {
 }
 
 function inActiveChat(m) {
-  if (state.activeChat === "room") return (m.room_id || "room-1") === "room-1";
-  if (isRoomChat(state.activeChat)) return m.room_id === state.activeChat;
-  return m.type === "direct" &&
-    (m.sender_session_id === state.activeChat || m.recipient_session_id === state.activeChat);
+  return messageInChat(m, state.activeChat);
 }
 
 function refreshMessage(message, scroll = false) {
@@ -2782,7 +2818,7 @@ function renderMessages(forceScrollBottom = false, changedId = null) {
     const initial = (name[0] || "?").toUpperCase();
 
     let directLine = "";
-    if (m.type === "direct" && state.activeChat === "room") {
+    if (m.type === "direct" && state.role === "operator") {
       const rec = m.recipient_session_id ? byId(m.recipient_session_id) : null;
       const recName = rec ? displayName(rec) : (m.recipient_agent_id || m.recipient_session_id || t("tab_direct"));
       directLine = `<div class="direct-tag">🔒 ${escapeHtml(t("direct_to"))} ${escapeHtml(recName)}</div>`;
@@ -3662,7 +3698,7 @@ const I18N = {
     plugins_title: "Erweiterungen",
     plugins_error: "Erweiterungen sind aus. Bitte plugins/installed.json prüfen und den Chatserver nach der Korrektur neu starten.",
     room_modal_title: "Neuer Raum / Gruppe",
-    room_edit_title: "Raum-Mitglieder bearbeiten",
+    room_edit_title: "Raum bearbeiten",
     room_name_lbl: "Raumname",
     room_name_ph: "z. B. backend oder design",
     room_topic_lbl: "Thema / Zweck (optional)",
@@ -3671,7 +3707,7 @@ const I18N = {
     err_room_name: "Bitte einen Raumnamen angeben.",
     creating_room: "Erstelle Raum …",
     saving_room: "Speichere Raum …",
-    tip_edit_members: "Mitglieder bearbeiten",
+    tip_edit_members: "Raum bearbeiten",
     tip_settings: "Einstellungen",
     tip_refresh: "Aktualisieren",
     tip_logout: "Abmelden",
@@ -3720,7 +3756,7 @@ const I18N = {
     lock_lt_1m: "<1 Min",
     lock_min: "noch {n} Min",
     side_more_agents: "Weitere Agenten",
-    btn_add_members: "+ Mitglieder",
+    btn_add_members: "Raum bearbeiten",
     pres_waiting: "wartet",
     pres_listening: "Hört zu",
     pres_unresponsive: "Reagiert nicht",
@@ -3816,6 +3852,7 @@ const I18N = {
     loading_settings: "Lade Server-Einstellungen …",
     settings_offline_hint: "Servereinstellungen nicht erreichbar. Bitte Verbindung prüfen.",
     settings_superseded_hint: "Du bist woanders angemeldet, bitte neu anmelden.",
+    login_expired: "Deine Anmeldung gilt nicht mehr, bitte neu anmelden.",
     conn_superseded: "Woanders angemeldet",
   },
   en: {
@@ -3907,7 +3944,7 @@ const I18N = {
     plugins_title: "Extensions",
     plugins_error: "Extensions are off. Check plugins/installed.json and restart the chat server after correcting it.",
     room_modal_title: "New room / group",
-    room_edit_title: "Edit room members",
+    room_edit_title: "Edit room",
     room_name_lbl: "Room name",
     room_name_ph: "e.g. backend or design",
     room_topic_lbl: "Topic / purpose (optional)",
@@ -3916,7 +3953,7 @@ const I18N = {
     err_room_name: "Please enter a room name.",
     creating_room: "Creating room …",
     saving_room: "Saving room …",
-    tip_edit_members: "Edit members",
+    tip_edit_members: "Edit room",
     tip_settings: "Settings",
     tip_refresh: "Refresh",
     tip_logout: "Sign out",
@@ -3965,7 +4002,7 @@ const I18N = {
     lock_lt_1m: "<1 min",
     lock_min: "{n} min left",
     side_more_agents: "More agents",
-    btn_add_members: "+ Members",
+    btn_add_members: "Edit room",
     pres_waiting: "waiting",
     pres_listening: "Listening",
     pres_unresponsive: "Not responding",
@@ -4061,6 +4098,7 @@ const I18N = {
     loading_settings: "Loading server settings …",
     settings_offline_hint: "Server settings unavailable. Check your connection.",
     settings_superseded_hint: "You are signed in elsewhere, please sign in again.",
+    login_expired: "Your sign-in is no longer valid, please sign in again.",
     conn_superseded: "Signed in elsewhere",
   },
 };
@@ -4475,7 +4513,7 @@ function openRoomModal(editRoom = null) {
   const isEdit = !!(editRoom && editRoom.room_id);
   state.editingRoomId = isEdit ? editRoom.room_id : null;
   $("room-name").value = isEdit ? (editRoom.name || "") : "";
-  $("room-name").disabled = isEdit;
+  $("room-name").disabled = false;
   $("room-topic").value = isEdit ? (editRoom.topic || "") : "";
   const titleEl = $("room-modal-title-text");
   if (titleEl) titleEl.textContent = isEdit ? t("room_edit_title") : t("room_modal_title");
@@ -4510,8 +4548,7 @@ function openRoomModal(editRoom = null) {
     </label>`;
   }).join("");
   $("room-modal").hidden = false;
-  if (isEdit) $("room-topic").focus();
-  else $("room-name").focus();
+  $("room-name").focus();
 }
 function closeRoomModal() {
   state.editingRoomId = null;
@@ -4547,12 +4584,13 @@ $("create-room-submit").addEventListener("click", async () => {
   const name = $("room-name").value.trim();
   const topic = $("room-topic").value.trim();
   const members = [...document.querySelectorAll("[data-room-member]:checked")].map((cb) => cb.dataset.roomMember);
+  if (!name) { setStatus("room-modal-status", t("err_room_name"), true); return; }
   if (state.editingRoomId) {
     try {
       setStatus("room-modal-status", t("saving_room"));
       await api(`/v1/rooms/${encodeURIComponent(state.editingRoomId)}/members`, {
         method: "POST",
-        json: { topic, members },
+        json: { name, topic, members },
       });
       await loadRooms();
       state.lastSidebarHtml = "";
@@ -4564,7 +4602,6 @@ $("create-room-submit").addEventListener("click", async () => {
     }
     return;
   }
-  if (!name) { setStatus("room-modal-status", t("err_room_name"), true); return; }
   try {
     setStatus("room-modal-status", t("creating_room"));
     const created = await api("/v1/rooms", { method: "POST", json: { name, topic, members } });
@@ -4906,5 +4943,14 @@ document.addEventListener("keydown", (ev) => {
 });
 
 syncQuickThemeBtn();
-showLoginTab("operator");
-void refreshOperatorStatus();
+function restoreLogin() {
+  const savedAuth = loadAuth();
+  showLoginTab(savedAuth?.role || "operator");
+  if (savedAuth?.token) {
+    Object.assign(state, savedAuth);
+    void openChat();
+  } else {
+    void refreshOperatorStatus();
+  }
+}
+restoreLogin();

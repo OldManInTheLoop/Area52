@@ -1113,17 +1113,50 @@ pub layer Area52Memory(
     }
 
     fn api_update_room(room_id: str, payload: UpdateRoomRequest) -> RoomView fails { ApiError } {
+        let requested_name: Option<str> = match payload.name.clone() {
+            .Some(raw) => {
+                let clean: str = raw.trim()
+                if clean.is_empty() {
+                    fail ApiError.InvalidRequest {}
+                }
+                Option.Some(clean)
+            }
+            .None => Option.None,
+        }
         rooms.with(|mut state: PersistedRooms| {
+            let found: bool = false
+            for existing in state.rooms {
+                if existing.room_id == room_id {
+                    found = true
+                } else if requested_name.clone() is .Some(new_name) {
+                    if eq_ignore_ascii_case(existing.name, new_name) {
+                        fail ApiError.RoomNameInUse {}
+                    }
+                }
+            }
+            if !found {
+                fail ApiError.RoomNotFound {}
+            }
             let next_rooms: Vec<RoomView> = []
             let updated_opt: Option<RoomView> = Option.None
             for rm in state.rooms {
                 if rm.room_id == room_id {
-                    let clean_members: Vec<str> = []
-                    for m in payload.members {
-                        let tm: str = m.trim()
-                        if !tm.is_empty() {
-                            clean_members.push(tm)
-                        }
+                    let next_members: Vec<str> = match payload.members.clone() {
+                        .Some(list) => {
+                            let clean_members: Vec<str> = []
+                            for m in list {
+                                let tm: str = m.trim()
+                                if !tm.is_empty() {
+                                    clean_members.push(tm)
+                                }
+                            }
+                            clean_members
+                        },
+                        .None => rm.members.clone(),
+                    }
+                    let next_name: str = match requested_name.clone() {
+                        .Some(n) => n,
+                        .None => rm.name.clone(),
                     }
                     let next_topic: str = match payload.topic.clone() {
                         .Some(t) => t.trim(),
@@ -1131,9 +1164,9 @@ pub layer Area52Memory(
                     }
                     let u = RoomView {
                         room_id: rm.room_id.clone(),
-                        name: rm.name.clone(),
+                        name: next_name,
                         topic: next_topic,
-                        members: clean_members,
+                        members: next_members,
                     }
                     updated_opt = Option.Some(u.clone())
                     next_rooms.push(u)
@@ -1832,8 +1865,9 @@ priv fn personal_main_call(text: str, name: str) -> bool {
 }
 
 priv fn visible_room_post(msg: MessageViewDto, session: SessionView, rooms: PersistedRooms, assigned: bool) -> bool {
+    if msg.type == "direct" { return true }
     if msg.room_id != AREA52_ROOM_ID { return can_view_room(rooms, msg.room_id.clone(), session) }
-    !assigned || msg.type == "direct" || msg.sender_session_id == session.session_id ||
+    !assigned || msg.sender_session_id == session.session_id ||
         (!msg.deleted && personal_main_call(msg.content, session.agent_id))
 }
 
@@ -1873,9 +1907,9 @@ priv fn can_read_message_in_rooms(message: Message, session: SessionView, rooms_
     if !can_read_message_for(message, session.session_id, session.agent_id, op) {
         return false
     }
-    if op { return true }
+    if op || message.type == .Direct { return true }
     if message.room_id == AREA52_ROOM_ID {
-        return message.type == .Direct || message.sender_session_id == session.session_id ||
+        return message.sender_session_id == session.session_id ||
             !assigned_to_room(rooms_state, session) || (!message.deleted && personal_main_call(message.content, session.agent_id))
     }
     can_view_room(rooms_state, message.room_id.clone(), session)

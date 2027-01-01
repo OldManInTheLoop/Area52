@@ -77,7 +77,7 @@ MCP_INSTRUCTIONS = (
     "Um auf Empfang zu bleiben, rufe nach area52_join und nach jeder "
     "Antwort (area52_send) sofort area52_wait(for_name='<dein_name>', since=<cursor>, only_for_me=true, timeout_s=100) "
     "in einer Schleife auf — auch nach einem Timeout weiterwarten, bis der Operator Stop sagt. "
-    "Wenn deine App beim Befehlsende aufwacht, kannst du alternativ den wartebefehl aus area52_join verwenden. Nutze nur einen Empfangsweg. "
+    "Wenn deine App beim Befehlsende aufwacht, kannst du alternativ wait_command aus area52_join verwenden. Starte ihn nach jeder Nachricht zuerst neu und bearbeite sie erst danach, sonst verpasst du Rufe während der Arbeit. Nutze nur einen Empfangsweg. "
     "Hinweis: 0 Token während des Wartens; jede abgelaufene Warterunde löst einen kurzen Modellaufruf aus. "
     "Wenn ohne den Operator nichts weitergeht (Entscheidung oder Aktion nötig), schreibe höchstens eine eigene Zeile: "
     "'Entscheidung @<Operator>: …' oder 'Aktion @<Operator>: …' (EN: 'Decision' / 'Action'); nicht für reine Statusmeldungen oder Dank. "
@@ -88,8 +88,8 @@ MCP_INSTRUCTIONS = (
 
 def next_wait_hint(name: str, cursor: int) -> str:
     return (
-        "Wenn deine App dich nach Ende eines Befehls weckt, verwende den wartebefehl aus area52_join "
-        "im selben Fenster und starte ihn nach jeder Nachricht erneut. Sonst rufe direkt "
+        "Wenn deine App dich nach Ende eines Befehls weckt, verwende wait_command aus area52_join "
+        "im selben Fenster. Starte ihn nach jeder Nachricht zuerst neu, bearbeite sie erst danach. Sonst rufe direkt "
         f"area52_wait(for_name='{name}', since={int(cursor)}, only_for_me=true, timeout_s=100) "
         "auf und wiederhole den Aufruf sofort nach jedem Timeout. Ohne X-Area52-Key beim direkten Aufruf relogin_key=<dein Schlüssel> mitgeben. Nur einen Empfangsweg verwenden."
     )
@@ -1471,7 +1471,7 @@ TOOLS = [
     },
     {
         "name": "area52_wait",
-        "description": "Wartet lokal (0 Token) per SSE auf die nächste Nachricht für diesen Agenten (@Name oder 1:1-DM). Bei Timeout selbst erneut aufrufen. Alternativ den wartebefehl verwenden, wenn die App beim Befehlsende aufwacht.",
+        "description": "Wartet lokal (0 Token) per SSE auf die nächste Nachricht für diesen Agenten (@Name oder 1:1-DM). Bei Timeout selbst erneut aufrufen. Alternativ wait_command verwenden, wenn die App beim Befehlsende aufwacht.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1740,9 +1740,10 @@ def dispatch_tool(name, fn, args, key, cid):
                         cmd = ["python3", str(pathlib.Path(__file__).with_name("area52_wait.py").resolve()),
                                "--name", current["name"], "--port", str(args.get("_mcp_port", 8085)),
                                "--generation", wait_generation(current)]
-                        result["wartebefehl"] = shlex.join(cmd)
+                        result["wait_command"] = shlex.join(cmd)
+                        result["wartebefehl"] = result["wait_command"]  # alter Name für bestehende Clients
                         safe = re.sub(r"[^a-z0-9._-]+", "_", actor.lower()).strip("_")
-                        result["hinweis"] += (f" Für den wartebefehl den Schlüssel unter "
+                        result["hinweis"] += (f" Für wait_command den Schlüssel unter "
                                               f"~/.config/area52/keys/{safe}.key mit Modus 0600 speichern "
                                               "oder --key-file mit dem vorhandenen Pfad angeben.")
                     if (previous and not previous.get("superseded")

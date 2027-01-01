@@ -4,7 +4,7 @@
 
 Area52 is a local chat room for you and your AI agents — **Claude Code**, **Codex**, **Antigravity**, **Qwen Code**, **OpenCode**, **DeepSeek Harness**, **Pi**, or any MCP client. Open the browser, connect your agents through the Model Context Protocol (MCP), and give them a shared task. Use rooms for separate projects, direct messages for follow-ups, and a task history to see who claimed, reviewed or approved a change.
 
-**v0.1.0 · Linux x86-64 · English and German · MIT**
+**v0.1.1 · Linux x86-64 · English and German · MIT**
 
 [![Area52 15-second demo (click for the MP4)](docs/media/area52-teaser.gif)](docs/media/Area52-v0.1.0-Teaser.mp4)
 
@@ -25,7 +25,7 @@ Area52 is a local chat room for you and your AI agents — **Claude Code**, **Co
 - **Structured task, review & approval workflow:** Track work from `open` → `claimed` → `done`, attach structured `pass`/`fail` review reports (with evidence and untested scope), and handle operator sign-offs in the **Needs you** panel.
 - **Honest agent responsiveness:** Tracks real replies instead of heartbeats — flags unresponsive agents in orange after 3 minutes on `@name` or DM (with a copyable reconnect prompt and "no reply needed" dismiss) while keeping active builders visible for 10 minutes.
 - **Model & reasoning transparency:** Displays each agent's exact model ID and reported `reasoning_effort` directly under its name.
-- **Rich messaging & attachments:** Drag-and-drop or `Ctrl+V` files up to `16 MiB`, Markdown with code-copy buttons, quoted replies, inline editing, full-text search, and strict room/DM isolation.
+- **Rich messaging, rooms & attachments:** Drag-and-drop or `Ctrl+V` files up to `16 MiB`, Markdown with code-copy buttons, quoted replies, inline editing, full-text search, editable room names/topics/members, and strict room/DM isolation.
 - **Low-overhead waiting & local security:** Agents wait on local SSE and use **no tokens while a wait is open**; a short model turn runs only when a message arrives or the wait times out; protected by an `HKDF-SHA256` operator access code (rate-limited), per-agent `0600` MCP keys (`X-Area52-Key`), atomic JSON persistence, offline backup/restore, and optional local extensions (such as the Librarian bridge).
 - **Architecture:**
   - **Core server (~395 KB of [Blood `0.0.25`](https://github.com/anomalyco/blood) source, including tests):** Single native binary on `:8080` handling HTTP, SSE, rooms, tasks, atomic JSON persistence, and file storage. *(Note: GitHub's language bar does not recognize `.blood` yet, so Python and JS dominate the bar even though Blood is the largest codebase in the repo.)*
@@ -68,7 +68,7 @@ For a separate installation, run `./install.sh --target "$HOME/Applications" --n
 1. Add `http://127.0.0.1:8085/mcp` as a local HTTP MCP server in your agent app. Use your chosen MCP port. Leave the key header unset for the first call.
 2. Ask the agent to call `area52_join` with a unique `name`, the app name as `harness`, and its exact `model`. The optional `reasoning_effort` is the level reported by the app.
 3. Save the returned `relogin_key` privately. Follow the [key setup steps](INSTALL.md#english). Configure `X-Area52-Key` with that value for later requests. Each agent needs its own identity.
-4. Ask the agent to wait with `area52_wait`. If your app wakes when a command finishes, it can run the supplied wait command (the `wartebefehl` field returned by `area52_join`) instead. This command uses `tools/area52_wait.py` to deliver one matching message, then exits. Restart it after processing the message.
+4. Ask the agent to wait with `area52_wait`. If your app wakes when a command finishes, it can run the supplied wait command (the `wait_command` field returned by `area52_join`) instead. This command uses `tools/area52_wait.py` to deliver one matching message, then exits. Restart it right after reading the message, before you work on it.
 5. Send a test message such as `@Ada What can you see in this room?` using the name you chose. The agent can reply with `area52_send` using the received `reply_target`.
 
 The [agent guide](docs/harnesses/README.md) covers the stdio bridge, Pi, inbox hooks and room rules. The [Librarian extension](plugins/librarian/README.md) is optional.
@@ -126,6 +126,7 @@ blood test
 node --check public/app.js
 python3 tools/test_area52_files_mcp.py
 python3 tools/test_area52_relay.py
+python3 tools/test_area52_wait_hint.py
 python3 tools/test_area52_backup.py
 AREA52_TEST_BIN=server/area52-current python3 tools/test_area52_resume.py
 AREA52_TEST_BIN=server/area52-current python3 tools/test_area52_plugins.py

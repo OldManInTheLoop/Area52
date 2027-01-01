@@ -191,8 +191,9 @@ pub struct CreateRoomRequest {
 
 @derive(std.Json)
 pub struct UpdateRoomRequest {
+    pub name: Option<str> = .None,
     pub topic: Option<str> = .None,
-    pub members: Vec<str> = [],
+    pub members: Option<Vec<str>> = .None,
 }
 
 @derive(std.Json)

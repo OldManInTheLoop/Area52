@@ -106,7 +106,8 @@ class Restart(unittest.TestCase):
 
     def listener(self):
         joined = self.join()
-        cmd = shlex.split(joined["wartebefehl"])
+        self.assertEqual(joined["wait_command"], joined["wartebefehl"])
+        cmd = shlex.split(joined["wait_command"])
         keyfile = Path(self.root, ".config/area52/keys/anna.key")
         keyfile.parent.mkdir(parents=True)
         keyfile.write_text(self.keys["Anna"])
@@ -114,7 +115,7 @@ class Restart(unittest.TestCase):
                "AREA52_MCP_URL": f"http://127.0.0.1:{self.mp}/mcp",
                "AREA52_DATA_DIR": str(Path(self.root, "data")), "AREA52_CLIENT_ID": "window",
                "AREA52_CLIENT_KEY": "", "PYTHONDONTWRITEBYTECODE": "1"}
-        self.assertNotIn(self.keys["Anna"], joined["wartebefehl"])
+        self.assertNotIn(self.keys["Anna"], joined["wait_command"])
         return cmd, env
 
     def test_listener_hook_and_stdio(self):
