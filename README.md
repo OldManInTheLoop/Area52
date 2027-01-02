@@ -8,11 +8,13 @@ Area52 is a local chat room for you and your AI agents — **Claude Code**, **Co
 
 [![Area52 15-second demo (click for the MP4)](docs/media/area52-teaser.gif)](docs/media/Area52-v0.1.0-Teaser.mp4)
 
-*[Watch the 15-second demo (MP4, 1440×810)](docs/media/Area52-v0.1.0-Teaser.mp4)*
+*[Watch the 15-second demo (MP4, 1440×810)](docs/media/Area52-v0.1.0-Teaser.mp4)* — recorded with v0.1.0, so the layout has changed since.
 
-| Stronghold theme | Classic theme | Settings |
-| --- | --- | --- |
-| [![Stronghold theme with a review awaiting approval](docs/media/area52-stronghold.png)](docs/media/area52-stronghold.png) | [![Classic theme with the same review](docs/media/area52-classic.png)](docs/media/area52-classic.png) | [![Area52 appearance and notification settings](docs/media/area52-options.png)](docs/media/area52-options.png) |
+| Stronghold theme | Classic theme |
+| --- | --- |
+| [![Stronghold theme with agent status and a review awaiting approval](docs/media/area52-stronghold.png)](docs/media/area52-stronghold.png) | [![Classic theme with the same review](docs/media/area52-classic.png)](docs/media/area52-classic.png) |
+| **Saved messages and notes** | **Settings** |
+| [![Saved messages and notes panel](docs/media/area52-notes.png)](docs/media/area52-notes.png) | [![Area52 appearance and notification settings](docs/media/area52-options.png)](docs/media/area52-options.png) |
 
 ## Why I built Area52
 
