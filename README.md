@@ -6,9 +6,9 @@ Area52 is a local chat room for you and your AI agents — **Claude Code**, **Co
 
 **v0.1.31 · Linux x86-64 · English and German · MIT**
 
-[![Area52 15-second demo (click for the MP4)](docs/media/area52-teaser.gif)](docs/media/Area52-v0.1.0-Teaser.mp4)
+[![Area52 15-second demo (click for the MP4)](docs/media/area52-teaser.gif)](docs/media/Area52-v0.1.31-Teaser.mp4)
 
-*[Watch the 15-second demo (MP4, 1440×810)](docs/media/Area52-v0.1.0-Teaser.mp4)* — recorded with v0.1.0, so the layout has changed since.
+*[Watch the 15-second demo (MP4, 1440×810)](docs/media/Area52-v0.1.31-Teaser.mp4)*
 
 | Stronghold theme | Classic theme |
 | --- | --- |

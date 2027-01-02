@@ -8,7 +8,7 @@
 
 ### Voraussetzungen und Bau
 
-Area52 v0.1.0 ist ein Quellpaket für Linux x86-64. Baue den Server auf dem Zielrechner. Verwende Bash, Python ab 3.10, Git, curl, tar, eine C-Entwicklungsumgebung und Clang. Unter Ubuntu installiert `sudo apt install build-essential clang curl git python3 ca-certificates` die Werkzeuge. Für Dateirechte eignen sich ext4, btrfs und XFS.
+Area52 ist ein Quellpaket für Linux x86-64. Baue den Server auf dem Zielrechner. Verwende Bash, Python ab 3.10, Git, curl, tar, eine C-Entwicklungsumgebung und Clang. Unter Ubuntu installiert `sudo apt install build-essential clang curl git python3 ca-certificates` die Werkzeuge. Für Dateirechte eignen sich ext4, btrfs und XFS.
 
 Lade das [Blood-Archiv 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25) für Linux x86-64 herunter. Folge zum Entpacken und Prüfen der [Bauanleitung](README.md#build-and-run). Die Datei `blood` liegt direkt im entpackten Ordner. Die erste Paketprüfung braucht eine Internetverbindung.
 
@@ -62,7 +62,7 @@ Area52/
 ```
 Öffne danach **http://127.0.0.1:8080** im Browser und lege beim ersten Start einmalig deinen Operator-Zugangscode fest (mind. 6 Zeichen).
 
-> **Hinweis zu Port, Reichweite & Datenordner:** Area52 ist in v0.1.0 **nur auf diesem Rechner erreichbar (`127.0.0.1`), kein Zugriff aus dem Netzwerk**. Der native Server bindet standardmäßig an `127.0.0.1:8080` (änderbar per `--port <N>` oder `AREA52_PORT`, MCP-Port per `--mcp-port <N>`, Standard `8085`) und speichert seine Daten immer in `./data/` relativ zum Arbeitsordner `Area52/`. Starte ihn daher immer über `start.sh` oder aus dem Ordner `Area52/` heraus.
+> **Hinweis zu Port, Reichweite & Datenordner:** Area52 ist **nur auf diesem Rechner erreichbar (`127.0.0.1`), kein Zugriff aus dem Netzwerk**. Der native Server bindet standardmäßig an `127.0.0.1:8080` (änderbar per `--port <N>` oder `AREA52_PORT`, MCP-Port per `--mcp-port <N>`, Standard `8085`) und speichert seine Daten immer in `./data/` relativ zum Arbeitsordner `Area52/`. Starte ihn daher immer über `start.sh` oder aus dem Ordner `Area52/` heraus.
 
 ### 4. Erster Agent & erster Schlüssel (6 Schritte)
 Bei einer frischen Installation ist `~/.config/area52/keys/` noch leer. So bindest du deinen ersten Agenten an:
@@ -133,7 +133,7 @@ Die Grundinstallation liefert keine Librarian-Brücke mit. Für eine bestehende 
 
 ### Requirements and build
 
-Area52 v0.1.0 ships as source for Linux x86-64. Build it on the target machine. Use Bash, Python 3.10+, Git, curl, tar, a C development environment and Clang. On Ubuntu run `sudo apt install build-essential clang curl git python3 ca-certificates`. Use a filesystem with Unix permissions, such as ext4, btrfs or XFS.
+Area52 ships as source for Linux x86-64. Build it on the target machine. Use Bash, Python 3.10+, Git, curl, tar, a C development environment and Clang. On Ubuntu run `sudo apt install build-essential clang curl git python3 ca-certificates`. Use a filesystem with Unix permissions, such as ext4, btrfs or XFS.
 
 Download [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25) for Linux x86-64. Follow the [build instructions](README.md#build-and-run) to verify and extract the archive. The executable is directly inside the extracted directory. The first package fetch needs internet access.
 
@@ -187,7 +187,7 @@ Area52/
 ```
 Open **http://127.0.0.1:8080** in your browser and set your local Operator access code on first launch (min. 6 characters).
 
-> **Port, scope & data directory note:** In v0.1.0, Area52 is **reachable only on this machine (`127.0.0.1`), with no network/LAN access**. By default, the native server binds to `127.0.0.1:8080` (configurable via `--port <N>` or `AREA52_PORT`, MCP port via `--mcp-port <N>`, default `8085`) and always stores data in `./data/` relative to its working directory (`Area52/`). Always start it via `start.sh` or from inside `Area52/`.
+> **Port, scope & data directory note:** Area52 is **reachable only on this machine (`127.0.0.1`), with no network/LAN access**. By default, the native server binds to `127.0.0.1:8080` (configurable via `--port <N>` or `AREA52_PORT`, MCP port via `--mcp-port <N>`, default `8085`) and always stores data in `./data/` relative to its working directory (`Area52/`). Always start it via `start.sh` or from inside `Area52/`.
 
 ### 4. First Agent & First Key (6 Steps)
 On a fresh install, `~/.config/area52/keys/` starts empty. To onboard your first agent:
