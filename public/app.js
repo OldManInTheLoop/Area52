@@ -9,6 +9,7 @@ const ICON_REPLY = `<svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="tru
 const ICON_TASK = `<svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>`;
 const ICON_EDIT = `<svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>`;
 const ICON_TRASH = `<svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6M14 11v6"/></svg>`;
+const ICON_NOTE = `<svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/></svg>`;
 // Zwei Fassungen: klassisch und Dune Stronghold; styles.css zeigt die passende.
 const MAIN_ROOM_ICON_SVG = `<svg class="ico-classic" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" aria-hidden="true"><g stroke="#06cf9c" stroke-width="3" stroke-linecap="round" fill="none"><g class="radio-wave"><path d="M22 10A14 14 0 0 0 22 28M42 10A14 14 0 0 1 42 28"/></g><g class="radio-wave rw2"><path d="M15 5A22 22 0 0 0 15 33M49 5A22 22 0 0 1 49 33"/></g></g><circle cx="32" cy="19" r="4.5" fill="#06cf9c"/><path d="M32 23.5L21 56M32 23.5L43 56M25.5 42H38.5M23 50H41M28.5 34H35.5" stroke="#f0f5f7" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg><svg class="ico-fort" viewBox="0 0 64 64" aria-hidden="true"><path fill="var(--card)" d="M0 0h64v64H0z"/><g stroke="var(--mint)" stroke-width="3" stroke-linecap="round" fill="none"><g class="radio-wave"><path d="M22 10A14 14 0 0 0 22 28M42 10A14 14 0 0 1 42 28"/></g><g class="radio-wave rw2"><path d="M15 5A22 22 0 0 0 15 33M49 5A22 22 0 0 1 49 33"/></g></g><circle cx="32" cy="19" r="4.5" fill="var(--mint)"/><path d="M32 23.5L21 57M32 23.5L43 57M25.5 42H38.5M23 50H41M28.5 34H35.5" stroke="var(--stone)" stroke-width="3.2" stroke-linejoin="round" fill="none"/><path fill="var(--moon)" d="M0 58L24 54L42 57L64 52V64H0Z"/></svg>`;
 
@@ -418,7 +419,7 @@ function lastReplyInfo(session) {
   return Number.isNaN(bestTs) ? null : { ts: bestTs, cursor: bestCursor };
 }
 
-function pendingOperatorPrompt(session, nowMs = Date.now()) {
+function pendingOperatorPrompt(session, nowMs = Date.now(), immediate = false) {
   if (!session || session.session_id === "operator") return null;
   const name = displayName(session);
   const baseName = String(session.agent_id || name || "").trim();
@@ -459,6 +460,7 @@ function pendingOperatorPrompt(session, nowMs = Date.now()) {
   for (let j = promptIdx + 1; j < state.messages.length; j++) {
     const later = state.messages[j];
     if (!later || later.deleted) continue;
+    // Activity in another room also rules out a stalled agent.
     if (sessionMatchesAgent(session, later.sender_session_id)) return null;
   }
   for (const m of state.messages) {
@@ -486,7 +488,7 @@ function pendingOperatorPrompt(session, nowMs = Date.now()) {
   const connRaw = session.connected_at ? Date.parse(session.connected_at) : state.sessionConnectedAt.get(session.session_id);
   const waitStartTs = Number.isFinite(connRaw) ? Math.max(promptTs, connRaw) : promptTs;
   const waitedMs = nowMs - waitStartTs;
-  if (waitedMs < UNRESPONSIVE_MS) return null;
+  if (!immediate && waitedMs < UNRESPONSIVE_MS) return null;
   return {
     waitedMs,
     waitedMin: Math.max(3, Math.floor(waitedMs / 60_000)),
@@ -494,6 +496,56 @@ function pendingOperatorPrompt(session, nowMs = Date.now()) {
     messageId: promptMsg.message_id,
     agentKey,
   };
+}
+
+function unansweredPresence(session, nowMs) {
+  const pending = pendingOperatorPrompt(session, nowMs);
+  const picked = pending && session.receipts?.has(pending.messageId);
+  return pending && {
+    state: "unresponsive",
+    waves: 2,
+    waitedMin: pending.waitedMin,
+    waitedMs: pending.waitedMs,
+    pendingMessageId: pending.messageId,
+    agentKey: pending.agentKey,
+    label: `${t(picked ? "pres_no_answer" : "pres_unresponsive")} · ${formatWaitDuration(pending.waitedMs)}`,
+  };
+}
+
+// Ausgeblendet wird nur im Reiter "Online" und nur bis zur nächsten Aktivität dieser Sitzung.
+function hiddenAgents() {
+  try { return new Map(JSON.parse(localStorage.getItem(`area52_hidden_agents_v1_${needsDatasetFingerprint()}`) || "[]")); }
+  catch { return new Map(); }
+}
+function canHideAgent(s) {
+  return s.session_id !== "operator" && state.role === "operator" && state.sidebarTab === "online" && !isEffectivelyOnline(s);
+}
+function hideAgent(s) {
+  const hidden = hiddenAgents().set(s.session_id, s.last_seen_at || "");
+  try { localStorage.setItem(`area52_hidden_agents_v1_${needsDatasetFingerprint()}`, JSON.stringify([...hidden].slice(-200))); } catch { /* ignore */ }
+  state.lastSidebarHtml = "";
+  renderSidebar();
+}
+
+// A connection is not a claim of work, and an acknowledgement is not a reply.
+function agentActivity(s, pres) {
+  if (s.session_id === "operator" || typeof s.listening !== "boolean") return "";
+  const name = s.agent_id.toLowerCase();
+  const working = state.messages.some(m => !m.deleted && m.task_status === "claimed" &&
+    m.task_owner?.trim().toLowerCase() === name);
+  const pending = pendingOperatorPrompt(s, Date.now(), true);
+  const parts = [];
+  if (pending) {
+    const picked = s.receipts.has(pending.messageId);
+    parts.push([picked ? "picked" : "pending", t(picked ? "pres_picked" : "pres_pending")]);
+  }
+  if (working) parts.push(["working", t("pres_working")]);
+  if (s.listening) parts.push(["listening", t("pres_listening")]);
+  if (!parts.length) parts.push(["idle", pres.state === "away" ? t("pres_disconnected") : t("pres_idle")]);
+  const title = pending ? t("pres_receipt_hint") : pres.label;
+  return `<div class="agent-activity" title="${escapeHtml(title)}">${parts.map(([kind, label]) =>
+    `<span class="activity-${kind}">${escapeHtml(label)}</span>`).join("")}${canHideAgent(s)
+    ? `<button type="button" class="agent-hide" data-hide-sid="${escapeHtml(s.session_id)}" title="${escapeHtml(t("agent_hide_tip"))}" aria-label="${escapeHtml(`${displayName(s)}: ${t("agent_hide")}`)}">${escapeHtml(t("agent_hide"))}</button>` : ""}</div>`;
 }
 
 function sessionPresence(session, nowMs = Date.now()) {
@@ -509,24 +561,14 @@ function sessionPresence(session, nowMs = Date.now()) {
     : t("pres_no_reply");
 
   if (isEffectivelyOnline(session)) {
-    const pending = pendingOperatorPrompt(session, nowMs);
-    if (pending) {
-      return {
-        state: "unresponsive",
-        waves: 2,
-        waitedMin: pending.waitedMin,
-        waitedMs: pending.waitedMs,
-        pendingMessageId: pending.messageId,
-        agentKey: pending.agentKey,
-        label: `${t("pres_unresponsive")} · ${formatWaitDuration(pending.waitedMs)}`,
-      };
-    }
-    // Verbunden, aber seit über einem Tag ohne Antwort: gedämpftes Zeichen statt vollem Grün.
-    const quiet = !lastRep || nowMs - lastRep.ts > 86_400_000;
+    const silent = unansweredPresence(session, nowMs);
+    if (silent) return silent;
+    // Nur ältere Server ohne Empfangsstatus brauchen die Schätzung über die letzte Antwort.
+    const quiet = session.listening == null && (!lastRep || nowMs - lastRep.ts > 86_400_000);
     return {
       state: "waiting",
-      waves: quiet ? 2 : 3,
-      label: `${t("pres_listening")} · ${replySuffix}`,
+      waves: session.listening === false ? 0 : quiet ? 2 : 3,
+      label: `${t(session.listening === false ? "pres_idle" : "pres_listening")} · ${replySuffix}`,
     };
   }
   // 10-Minuten-Fenster behalten, damit ein Agent während des Bauens im Online-Reiter bleibt
@@ -536,7 +578,15 @@ function sessionPresence(session, nowMs = Date.now()) {
     if (diffMs <= 600_000) {
       const mins = Math.floor(diffMs / 60_000);
       const label = mins < 1 ? t("pres_recent_now") : t("pres_recent_min").replace("{n}", String(mins));
-      return { state: "recent", waves: 1, label };
+      return { state: "recent", waves: session.listening === false ? 0 : 1, label };
+    }
+    // Lange Aufträge laufen ohne Kontakt zu Area52. Der Agent bleibt deshalb sichtbar, aber ohne Empfangszeichen.
+    if (diffMs <= 7_200_000) {
+      // Wer so lange weg ist und dir nicht antwortet, hat wahrscheinlich den Empfang verloren.
+      const silent = unansweredPresence(session, nowMs);
+      if (silent) return silent;
+      const label = t("pres_quiet_min").replace("{n}", String(Math.floor(diffMs / 60_000)));
+      return { state: "recent", waves: 0, label };
     }
   }
   return {
@@ -563,8 +613,8 @@ function openUnresponsiveModal(sessionId) {
   $("unresponsive-modal-title").textContent = `${name} — ${t("pres_unresponsive")}`;
   $("unresponsive-modal-desc").textContent = t("unresp_desc").replace("{name}", name);
   const promptText = resolvedLang() === "en"
-    ? `Call area52_join(name="${name}", harness="${harness}", model="${model}", uebernehmen=true).\nThen call area52_wait(for_name="${name}", only_for_me=true, timeout_s=100). Reply to messages with area52_send.\nCall area52_wait again right after each reply or timeout. Do not start a background script for it.`
-    : `Rufe area52_join auf mit name="${name}", harness="${harness}", model="${model}", uebernehmen=true.\nRufe danach area52_wait auf (for_name="${name}", only_for_me=true, timeout_s=100). Antworte auf Nachrichten mit area52_send.\nRufe area52_wait nach jeder Antwort und nach jedem Timeout sofort wieder auf. Starte dafür kein eigenes Hintergrundprogramm.`;
+    ? `Call area52_join(name="${name}", harness="${harness}", model="${model}").\nThen call area52_wait(for_name="${name}", only_for_me=true, timeout_s=100). Reply to messages with area52_send.\nCall area52_wait again right after each reply or timeout. Do not start a background script for it.\nIf you still have fenster_code from your last join, pass it to area52_join to keep your name. Always use the name returned by area52_join.`
+    : `Rufe area52_join auf mit name="${name}", harness="${harness}", model="${model}".\nRufe danach area52_wait auf (for_name="${name}", only_for_me=true, timeout_s=100). Antworte auf Nachrichten mit area52_send.\nRufe area52_wait nach jeder Antwort und nach jedem Timeout sofort wieder auf. Starte dafür kein eigenes Hintergrundprogramm.\nHast du noch fenster_code aus deiner letzten Anmeldung, gib ihn bei area52_join mit, dann behältst du deinen Namen. Verwende immer den Namen aus der Antwort von area52_join.`;
   $("unresponsive-prompt").textContent = promptText;
   $("unresponsive-copy-btn").textContent = t("copy");
   const dismissBtn = $("unresponsive-dismiss-btn");
@@ -1321,6 +1371,210 @@ async function decideApproval(id, decision) {
   await loadApprovals();
 }
 
+// Merkliste: private Notizen des Operators. Der Server kennt nur Text und Nachrichtennummer,
+// Absender und Inhalt kommen hier aus dem geladenen Verlauf.
+const notesUi = { items: [], tab: "open", query: "", editId: "", editText: "", fromMessage: false, busy: false, seq: 0 };
+
+async function loadNotes(snapshot = authSnapshot()) {
+  if (state.role !== "operator" || !authIsCurrent(snapshot) || !snapshot.token) return;
+  const seq = ++notesUi.seq;
+  try {
+    const res = await api("/v1/operator/notes");
+    if (!authIsCurrent(snapshot) || seq !== notesUi.seq) return;
+    notesUi.items = Array.isArray(res?.notes) ? res.notes : [];
+    $("notes-toggle").hidden = false;
+    syncNoteButtons();
+    renderNotes();
+  } catch (err) {
+    // 404: älterer Server ohne Merkliste, der Knopf bleibt dann verborgen.
+    if (err?.status !== 404 && authIsCurrent(snapshot)) { $("notes-toggle").hidden = false; notesError(t("notes_load_error")); }
+  }
+}
+
+function resetNotes() {
+  Object.assign(notesUi, { items: [], tab: "open", query: "", editId: "", editText: "", fromMessage: false, busy: false, seq: notesUi.seq + 1 });
+  $("notes-toggle").hidden = true;
+  $("notes-panel").hidden = true;
+  $("notes-new").value = $("notes-search").value = "";
+  $("notes-list").replaceChildren();
+  notesError("");
+}
+
+const openNoteFor = (messageId) => notesUi.items.find((n) => n.message_id === messageId && !n.done_at);
+
+function notesError(text) {
+  $("notes-status").textContent = text;
+  $("notes-status").hidden = !text;
+}
+
+function syncNoteButtons() {
+  for (const btn of $("messages").querySelectorAll("[data-note-id]")) {
+    const on = !!openNoteFor(btn.dataset.noteId);
+    btn.hidden = $("notes-toggle").hidden;
+    btn.classList.toggle("is-noted", on);
+    btn.title = t(on ? "notes_noted" : "notes_remember");
+    btn.setAttribute("aria-label", btn.title);
+  }
+}
+
+function noteSource(note) {
+  if (!note.message_id) return null;
+  const m = state.messages.find((x) => x.message_id === note.message_id && !x.deleted);
+  if (!m) return { missing: true, search: "" };
+  const sender = byId(m.sender_session_id);
+  const who = m.sender_session_id === "operator" ? operatorDisplayName() : sender ? displayName(sender) : m.sender_session_id;
+  let where = t("notes_main_room");
+  if (m.type === "direct") where = t("tab_direct");
+  else if (m.room_id && m.room_id !== "room-1") where = state.rooms.find((r) => r.room_id === m.room_id)?.name || m.room_id;
+  return { who, where, when: formatTime(m.created_at, true), excerpt: stripMarkdownPlain(m.content).slice(0, 220), search: `${who} ${where} ${m.content}` };
+}
+
+function renderNotes() {
+  const open = notesUi.items.filter((n) => !n.done_at).length;
+  $("notes-count").textContent = String(open);
+  const panel = $("notes-panel");
+  if (panel.hidden) return;
+  for (const btn of panel.querySelectorAll("[data-notes-tab]")) {
+    const isOpen = btn.dataset.notesTab === "open";
+    btn.textContent = `${t(isOpen ? "notes_open" : "notes_done")} (${isOpen ? open : notesUi.items.length - open})`;
+    btn.classList.toggle("active", btn.dataset.notesTab === notesUi.tab);
+    btn.setAttribute("aria-pressed", String(btn.dataset.notesTab === notesUi.tab));
+  }
+  const words = notesUi.query.toLowerCase().split(/\s+/).filter(Boolean);
+  const order = (n) => (notesUi.tab === "done" ? n.done_at : n.created_at);
+  const rows = notesUi.items
+    .map((note, index) => ({ note, index, src: noteSource(note) }))
+    .filter(({ note, src }) => !!note.done_at === (notesUi.tab === "done")
+      && words.every((w) => `${note.text} ${src?.search || ""}`.toLowerCase().includes(w)))
+    .sort((a, b) => order(b.note) - order(a.note) || b.index - a.index);
+  const list = $("notes-list");
+  const active = list.contains(document.activeElement) ? document.activeElement : null;
+  const focus = active && [active.closest("[data-note]")?.dataset.note, active.dataset.noteAct, active.selectionStart, active.selectionEnd];
+  const btn = (act, cls = "pill") => `<button type="button" class="${cls}" data-note-act="${act}">${escapeHtml(t(`notes_${act}`))}</button>`;
+  list.innerHTML = rows.map(({ note, src }) => {
+    const editing = notesUi.editId === note.note_id;
+    return `
+    <section class="needs-card note-card" data-note="${escapeHtml(note.note_id)}">
+      ${editing ? `<textarea class="needs-reply-input" data-note-act="text" rows="2" maxlength="1000" placeholder="${escapeHtml(t("notes_text_ph"))}" aria-label="${escapeHtml(t("notes_text_ph"))}">${escapeHtml(notesUi.editText)}</textarea>`
+        : note.text ? `<p class="note-text">${escapeHtml(note.text)}</p>` : ""}
+      ${!src ? `<span class="needs-card-kind">${escapeHtml(formatTime(new Date(note.created_at * 1000).toISOString(), true))}</span>`
+        : src.missing ? `<p class="note-source">${escapeHtml(t("notes_gone"))}</p>`
+          : `<span class="needs-card-kind">${escapeHtml(`${src.who} · ${src.where} · ${src.when}`)}</span><p class="note-source">${escapeHtml(src.excerpt)}</p>`}
+      <div class="needs-card-acts">
+        ${editing ? btn("save", "btn-call") + btn("cancel")
+          : (src && !src.missing ? btn("jump", "btn-call") : "") + (note.done_at ? btn("reopen") + btn("remove") : btn("finish") + btn("edit"))}
+      </div>
+    </section>`;
+  }).join("") || `<p class="notes-empty">${escapeHtml(t(words.length ? "notes_none_found" : notesUi.tab === "done" ? "notes_none_done" : "notes_none"))}</p>`;
+  if (focus?.[0]) {
+    const el = list.querySelector(`[data-note="${CSS.escape(focus[0])}"] [data-note-act="${focus[1]}"]`);
+    el?.focus({ preventScroll: true });
+    if (focus[1] === "text") el?.setSelectionRange(focus[2], focus[3]);
+  }
+}
+
+function openNotes() {
+  $("notes-panel").hidden = false;
+  $("notes-toggle").setAttribute("aria-expanded", "true");
+  renderNotes();
+}
+
+function closeNotes() {
+  Object.assign(notesUi, { editId: "", editText: "", fromMessage: false });
+  $("notes-panel").hidden = true;
+  $("notes-toggle").setAttribute("aria-expanded", "false");
+  notesError("");
+}
+
+function editNote(note) {
+  Object.assign(notesUi, { tab: note.done_at ? "done" : "open", query: "", editId: note.note_id, editText: note.text });
+  $("notes-search").value = "";
+  openNotes();
+  const box = $("notes-list").querySelector(`[data-note="${CSS.escape(note.note_id)}"] textarea`);
+  box?.scrollIntoView({ block: "nearest" });
+  box?.focus();
+  box?.setSelectionRange(box.value.length, box.value.length);
+}
+
+// Schreibt eine Änderung und übernimmt erst die Antwort des Servers.
+async function sendNote(path, json) {
+  if (notesUi.busy) return null;
+  const snapshot = authSnapshot();
+  notesUi.busy = true;
+  notesError("");
+  try {
+    const res = await api(`/v1/operator/notes${path}`, { method: "POST", json });
+    if (!authIsCurrent(snapshot)) return null;
+    notesUi.seq += 1;
+    if (res.notes) notesUi.items = res.notes;
+    else if (notesUi.items.some((n) => n.note_id === res.note.note_id)) notesUi.items = notesUi.items.map((n) => (n.note_id === res.note.note_id ? res.note : n));
+    else notesUi.items = [...notesUi.items, res.note];
+    syncNoteButtons();
+    return res.note || res;
+  } catch (err) {
+    if (!authIsCurrent(snapshot)) return null;
+    openNotes();
+    notesError(t(err?.status === 409 ? "notes_full" : "notes_error"));
+    if (err?.status === 404) void loadNotes();
+    return null;
+  } finally {
+    notesUi.busy = false;
+  }
+}
+
+// Ein Klick speichert sofort. Der Satz dazu ist freiwillig.
+async function rememberMessage(messageId) {
+  const note = openNoteFor(messageId) || await sendNote("", { message_id: messageId });
+  if (!note) return;
+  notesUi.fromMessage = true;
+  editNote(note);
+}
+
+async function saveNoteText() {
+  const back = notesUi.fromMessage;
+  const done = await sendNote(`/${encodeURIComponent(notesUi.editId)}`, { text: notesUi.editText });
+  if (!done) return;
+  if (back) { closeNotes(); $("message-content").focus(); return; }
+  Object.assign(notesUi, { editId: "", editText: "" });
+  renderNotes();
+}
+
+$("notes-toggle").addEventListener("click", () => { if ($("notes-panel").hidden) { openNotes(); $("notes-search").focus(); } else closeNotes(); });
+$("close-notes").addEventListener("click", closeNotes);
+$("notes-search").addEventListener("input", (e) => { notesUi.query = e.target.value; renderNotes(); });
+$("notes-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const box = $("notes-new");
+  const text = box.value.trim();
+  if (!text || !await sendNote("", { text })) return;
+  // Nur leeren, was wirklich gespeichert wurde.
+  if (box.value.trim() === text) box.value = "";
+  notesUi.tab = "open";
+  renderNotes();
+});
+$("notes-new").addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); $("notes-form").requestSubmit(); }
+});
+$("notes-list").addEventListener("input", (e) => { if (e.target.dataset.noteAct === "text") notesUi.editText = e.target.value; });
+$("notes-panel").addEventListener("keydown", (e) => {
+  if (e.target.dataset.noteAct === "text" && e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); void saveNoteText(); }
+  if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); closeNotes(); $("notes-toggle").focus(); }
+});
+$("notes-panel").addEventListener("click", async (e) => {
+  const tab = e.target.closest("[data-notes-tab]")?.dataset.notesTab;
+  if (tab) { Object.assign(notesUi, { tab, editId: "", editText: "", fromMessage: false }); renderNotes(); return; }
+  const act = e.target.closest("button[data-note-act]")?.dataset.noteAct;
+  const note = notesUi.items.find((n) => n.note_id === e.target.closest("[data-note]")?.dataset.note);
+  if (!act || !note) return;
+  const path = `/${encodeURIComponent(note.note_id)}`;
+  if (act === "jump") { closeNotes(); if (!jumpToMessage(note.message_id)) { openNotes(); notesError(t("quote_unavailable")); } }
+  else if (act === "edit") editNote(note);
+  else if (act === "save") void saveNoteText();
+  else if (act === "cancel") { Object.assign(notesUi, { editId: "", editText: "", fromMessage: false }); renderNotes(); }
+  else if (act === "remove") { if (window.confirm(t("notes_remove_confirm")) && await sendNote(`${path}/delete`, {})) renderNotes(); }
+  else if (await sendNote(path, { done: act === "finish" })) renderNotes();
+});
+
 function renderApprovals() {
   const list = $("approvals-list");
   const cards = visibleApprovals();
@@ -1977,6 +2231,7 @@ function clearAuth() {
 
 function resetLocalState() {
   clearAuth();
+  resetNotes();
   clearTimeout(searchTimer);
   state.generation += 1;
   state.token = null;
@@ -2154,7 +2409,7 @@ async function openChat() {
   $("login-overlay").hidden = true;
   $("app-shell").hidden = false;
   try {
-    await Promise.all([loadSessions(snapshot), loadRooms(snapshot), loadLocks(snapshot), loadMessages(snapshot), loadApprovals(snapshot)]);
+    await Promise.all([loadSessions(snapshot), loadRooms(snapshot), loadLocks(snapshot), loadMessages(snapshot), loadApprovals(snapshot), loadNotes(snapshot)]);
   } catch (error) {
     if (!authIsCurrent(snapshot)) return;
     showLogin();
@@ -2185,6 +2440,19 @@ async function loadSessions(snapshot = authSnapshot()) {
   const prevNames = new Map(state.nameMap);
   const prevOnlineIds = new Set(state.sessions.filter((s) => isEffectivelyOnline(s)).map((s) => s.session_id));
   state.sessions = Array.isArray(result?.sessions) ? result.sessions : [];
+  // The operator alone receives message-specific acknowledgements.
+  if (state.role === "operator" && Array.isArray(result.listening)) {
+    const listening = new Set(result.listening);
+    const bySession = new Map();
+    for (const session of state.sessions) {
+      session.listening = listening.has(session.session_id);
+      session.receipts = new Set();
+      bySession.set(session.session_id, session.receipts);
+    }
+    for (const receipt of result.receipts || []) {
+      for (const id of receipt.session_ids) bySession.get(id)?.add(receipt.message_id);
+    }
+  }
   const now = Date.now();
   let hasGraceSession = false;
   for (const s of state.sessions) {
@@ -2220,6 +2488,7 @@ async function loadSessions(snapshot = authSnapshot()) {
   }
   // Chat-Verlauf bei reinem Online/Offline-Wechsel NICHT neu zeichnen,
   // wohl aber wenn neue Sessions oder geänderte Namen dazukommen (z. B. session-1 -> Orion).
+  if (prevCount === 0 || nameMapChanged) renderNotes();
   if (prevCount === 0) {
     renderMessages(true);
   } else if (nameMapChanged) {
@@ -2245,15 +2514,37 @@ function scheduleLoadSessions(snapshot) {
   }, 300);
 }
 
+function isClearedMessage(m) {
+  if (m.type === "direct") return false;
+  const room = state.rooms.find((r) => r.room_id === m.room_id);
+  return (m.cursor || 0) <= (room?.cleared_through || 0);
+}
+
+// Geleerte Räume verschwinden auch in Fenstern, die den alten Verlauf schon geladen hatten.
+function dropClearedMessages() {
+  const gone = new Set(state.messages.filter(isClearedMessage).map((m) => m.message_id));
+  if (!gone.size) return;
+  const rooms = new Set(state.messages.filter((m) => gone.has(m.message_id)).map((m) => m.room_id));
+  state.messages = state.messages.filter((m) => !gone.has(m.message_id));
+  for (const id of rooms) state.unreadByChat.delete(id);
+  if (gone.has(state.replyTo?.message_id)) setReplyTo(null);
+  // Nur das Zitat verwerfen, selbst geschriebener Text bleibt im Entwurf.
+  for (const draft of chatDrafts.values()) if (gone.has(draft.reply?.message_id)) draft.reply = null;
+  if (gone.has(state.editingMessageId)) state.editingMessageId = null;
+  renderMessages(true);
+}
+
 async function loadRooms(snapshot = authSnapshot()) {
   if (!authIsCurrent(snapshot) || !snapshot.token) return;
   try {
     const res = await api("/v1/rooms");
     if (!authIsCurrent(snapshot)) return;
     state.rooms = Array.isArray(res?.rooms) ? res.rooms : [];
+    dropClearedMessages();
     state.lastSidebarHtml = "";
     renderSidebar();
     renderChatHeader();
+    renderNotes();
   } catch { /* older server without /v1/rooms */ }
 }
 
@@ -2507,6 +2798,7 @@ function renderSidebar() {
   const seenAgents = new Set();
   const shownNames = new Set();
   const agentRows = [];
+  const hidden = hiddenAgents();
   for (const s of newestFirst) {
     if (s.session_id === mySid) continue;
     const pres = sessionPresence(s);
@@ -2515,6 +2807,7 @@ function renderSidebar() {
     const baseKey = (s.agent_id || s.username || s.session_id).trim().toLowerCase();
     if (!isEffectivelyOnline(s) && seenAgents.has(baseKey)) continue;
     seenAgents.add(baseKey);
+    if (!q && canHideAgent(s) && hidden.get(s.session_id) === (s.last_seen_at || "")) continue;
     const destinations = listeningRooms(s);
     const rowKey = grouped ? JSON.stringify([baseKey, destinations]) : baseKey;
     if (shownNames.has(rowKey)) continue;
@@ -2549,6 +2842,7 @@ function renderSidebar() {
             <span class="chat-item-time" title="${escapeHtml(pres.label)}${unreadOffline > 0 ? ` · ${unreadOffline} ${escapeHtml(t("unread"))}` : ""}">${escapeHtml(age)}${sigSvg(pres.waves, pres.label, pres.state)}</span>
           </div>
           ${agentModelLine(s)}
+          ${agentActivity(s, pres)}
           ${subHtml ? `<div class="chat-item-sub">${subHtml}</div>` : ""}
         </div>
       </div>` });
@@ -2583,6 +2877,13 @@ function renderSidebar() {
       else collapsedRooms.add(chat);
       renderSidebar();
       [...container.querySelectorAll("[data-fold]")].find(b => b.dataset.fold === chat)?.focus({ preventScroll: true });
+    });
+  }
+  for (const btn of container.querySelectorAll("[data-hide-sid]")) {
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const s = state.sessions.find(x => x.session_id === btn.dataset.hideSid);
+      if (s) hideAgent(s);
     });
   }
   for (const btn of container.querySelectorAll("[data-unresponsive-sid]")) {
@@ -3000,6 +3301,7 @@ function renderMessages(forceScrollBottom = false, changedId = null) {
           <div class="bubble-actions">
             <button type="button" class="bubble-act-btn" data-reply-id="${escapeHtml(m.message_id)}" title="${escapeHtml(t("tip_reply"))}">${ICON_REPLY}</button>
             <button type="button" class="bubble-act-btn" data-task-id="${escapeHtml(m.message_id)}" title="${escapeHtml(t("tip_task"))}">${ICON_TASK}</button>
+            ${state.role === "operator" ? `<button type="button" class="bubble-act-btn" data-note-id="${escapeHtml(m.message_id)}">${ICON_NOTE}</button>` : ""}
             ${canEdit ? `<button type="button" class="bubble-act-btn" data-edit-id="${escapeHtml(m.message_id)}" title="${escapeHtml(t("tip_edit"))}">${ICON_EDIT}</button>` : ""}
             ${canDelete ? `<button type="button" class="bubble-act-btn" data-delete-id="${escapeHtml(m.message_id)}" title="${escapeHtml(t("tip_delete"))}">${ICON_TRASH}</button>` : ""}
           </div>`}
@@ -3226,6 +3528,10 @@ function renderMessages(forceScrollBottom = false, changedId = null) {
       } catch (err) { setStatus("message-status", err.message, true); }
     });
   }
+  for (const btn of scope.querySelectorAll("[data-note-id]")) {
+    btn.addEventListener("click", () => void rememberMessage(btn.dataset.noteId));
+  }
+  syncNoteButtons();
   for (const btn of scope.querySelectorAll("[data-delete-id]")) {
     btn.addEventListener("click", async () => {
       const m = state.messages.find((x) => x.message_id === btn.dataset.deleteId);
@@ -3309,6 +3615,8 @@ function updateCursor(cursor) {
 function upsertMessage(message) {
   if (!message || !message.message_id) return;
   updateCursor(message.cursor);
+  // Verspätete Antworten dürfen einen geleerten Verlauf nicht zurückbringen.
+  if (isClearedMessage(message)) return false;
   const idx = state.messages.findIndex((m) => m.message_id === message.message_id);
   if (idx >= 0) {
     // The POST response and the event stream can deliver the same record.
@@ -3781,6 +4089,9 @@ const I18N = {
     plugins_error: "Erweiterungen sind aus. Bitte plugins/installed.json prüfen und den Chatserver nach der Korrektur neu starten.",
     room_modal_title: "Neuer Raum / Gruppe",
     room_edit_title: "Raum bearbeiten",
+    room_clear_lbl: "Verlauf leeren",
+    room_clear_hint: "Löscht alle Nachrichten in diesem Raum und ihre Dateien endgültig. Direktnachrichten bleiben.",
+    room_clear_confirm: "Verlauf von „{name}“ endgültig löschen? Alle Nachrichten und Dateien in diesem Raum sind danach weg. Das lässt sich nicht rückgängig machen.",
     room_name_lbl: "Raumname",
     room_name_ph: "z. B. backend oder design",
     room_topic_lbl: "Thema / Zweck (optional)",
@@ -3842,7 +4153,15 @@ const I18N = {
     side_more_agents: "Weitere Agenten",
     btn_add_members: "Raum bearbeiten",
     pres_waiting: "wartet",
-    pres_listening: "Hört zu",
+    pres_listening: "Auf Empfang",
+    pres_idle: "Kein offener Empfang",
+    agent_hide: "Ausblenden",
+    agent_hide_tip: "Aus „Online“ nehmen, bis der Agent wieder aktiv ist. Unter „Alle“ bleibt er sichtbar.",
+    pres_picked: "Abgeholt",
+    pres_no_answer: "Antwort offen",
+    pres_pending: "Abholung offen",
+    pres_working: "In Arbeit",
+    pres_receipt_hint: "Letzte direkte Nachricht oder persönliche Erwähnung. Abgeholt bestätigt den Abruf durch die Software, nicht das Lesen.",
     pres_unresponsive: "Reagiert nicht",
     pres_disconnected: "Nicht verbunden",
     pres_last_reply: "letzte Antwort",
@@ -3860,6 +4179,7 @@ const I18N = {
     unresp_dismiss_btn: "Keine Antwort nötig",
     pres_recent_now: "zuletzt aktiv vor <1 Min",
     pres_recent_min: "zuletzt aktiv vor {n} Min",
+    pres_quiet_min: "arbeitet evtl. noch · Kontakt vor {n} Min",
     pres_away: "weg",
     tip_jump_quote: "Zur zitierten Nachricht springen",
     quote_unavailable: "Zitierte Nachricht nicht verfügbar (gelöscht oder nicht sichtbar).",
@@ -3874,6 +4194,32 @@ const I18N = {
     theme_night_btn: "Zur Nachtansicht",
     msg_more: "Ganze Nachricht zeigen",
     msg_less: "Einklappen",
+    notes_title: "Merkliste",
+    notes_sub: "Nur für dich. Agenten sehen und hören davon nichts.",
+    notes_remember: "Für später merken",
+    notes_noted: "Gemerkt. Notiz öffnen",
+    notes_new_ph: "Neue Notiz",
+    notes_add: "Notieren",
+    notes_search_ph: "Notizen und Nachrichten durchsuchen",
+    notes_text_ph: "Woran willst du denken? (freiwillig)",
+    notes_open: "Offen",
+    notes_done: "Erledigt",
+    notes_jump: "Zur Stelle",
+    notes_finish: "Erledigt",
+    notes_reopen: "Wieder öffnen",
+    notes_edit: "Bearbeiten",
+    notes_remove: "Löschen",
+    notes_remove_confirm: "Diese Notiz endgültig löschen? Die Nachricht bleibt erhalten.",
+    notes_save: "Speichern",
+    notes_cancel: "Abbrechen",
+    notes_gone: "Die Nachricht ist nicht mehr vorhanden.",
+    notes_main_room: "Hauptraum",
+    notes_none: "Noch nichts gemerkt. Klicke an einer Nachricht auf das Lesezeichen.",
+    notes_none_done: "Noch nichts erledigt.",
+    notes_none_found: "Nichts gefunden.",
+    notes_error: "Nicht gespeichert. Bitte noch einmal versuchen.",
+    notes_load_error: "Die Merkliste lässt sich gerade nicht laden.",
+    notes_full: "Die Merkliste ist voll. Bitte erledigte Notizen löschen.",
     needs_you_title: "Wartet auf dich",
     approval_by: "Beantragt von",
     approval_left: "noch {n} Min. gültig",
@@ -4047,6 +4393,9 @@ const I18N = {
     plugins_error: "Extensions are off. Check plugins/installed.json and restart the chat server after correcting it.",
     room_modal_title: "New room / group",
     room_edit_title: "Edit room",
+    room_clear_lbl: "Clear history",
+    room_clear_hint: "Permanently deletes all messages in this room and their files. Direct messages stay.",
+    room_clear_confirm: "Permanently delete the history of “{name}”? All messages and files in this room will be gone. This cannot be undone.",
     room_name_lbl: "Room name",
     room_name_ph: "e.g. backend or design",
     room_topic_lbl: "Topic / purpose (optional)",
@@ -4109,6 +4458,14 @@ const I18N = {
     btn_add_members: "Edit room",
     pres_waiting: "waiting",
     pres_listening: "Listening",
+    pres_idle: "No active listener",
+    agent_hide: "Hide",
+    agent_hide_tip: "Remove from “Online” until the agent is active again. It stays visible under “All”.",
+    pres_picked: "Picked up",
+    pres_no_answer: "Awaiting reply",
+    pres_pending: "Pickup unconfirmed",
+    pres_working: "In progress",
+    pres_receipt_hint: "Latest direct message or personal mention. Pickup confirms software delivery, not reading.",
     pres_unresponsive: "Not responding",
     pres_disconnected: "Not connected",
     pres_last_reply: "last reply",
@@ -4126,6 +4483,7 @@ const I18N = {
     unresp_dismiss_btn: "No reply needed",
     pres_recent_now: "active <1 min ago",
     pres_recent_min: "active {n} min ago",
+    pres_quiet_min: "may still be working · contact {n} min ago",
     pres_away: "away",
     tip_jump_quote: "Jump to quoted message",
     quote_unavailable: "Quoted message unavailable (deleted or not visible).",
@@ -4140,6 +4498,32 @@ const I18N = {
     theme_night_btn: "Switch to night look",
     msg_more: "Show full message",
     msg_less: "Collapse",
+    notes_title: "Saved notes",
+    notes_sub: "Only for you. Agents don't see them and aren't notified.",
+    notes_remember: "Save for later",
+    notes_noted: "Saved. Open note",
+    notes_new_ph: "New note",
+    notes_add: "Add",
+    notes_search_ph: "Search notes and messages",
+    notes_text_ph: "What do you want to remember? (optional)",
+    notes_open: "Open",
+    notes_done: "Done",
+    notes_jump: "Go to message",
+    notes_finish: "Done",
+    notes_reopen: "Reopen",
+    notes_edit: "Edit",
+    notes_remove: "Delete",
+    notes_remove_confirm: "Delete this note for good? The message stays.",
+    notes_save: "Save",
+    notes_cancel: "Cancel",
+    notes_gone: "The message is no longer available.",
+    notes_main_room: "Main room",
+    notes_none: "Nothing saved yet. Click the bookmark on a message.",
+    notes_none_done: "Nothing done yet.",
+    notes_none_found: "No results.",
+    notes_error: "Not saved. Please try again.",
+    notes_load_error: "Saved notes can't be loaded right now.",
+    notes_full: "Your notes are full. Please delete finished ones.",
     needs_you_title: "Needs you",
     approval_by: "Requested by",
     approval_left: "valid for {n} min",
@@ -4279,6 +4663,7 @@ function applyUiLanguage() {
     renderSidebar();
     renderChatHeader();
     renderMessages(false);
+    renderNotes();
     if (state.pendingFiles?.length) setPendingFiles(state.pendingFiles);
     if (state.replyTo) $("reply-preview-sender").textContent = `${t("replying_to")} ${state.replyTo.senderName}`;
   }
@@ -4641,6 +5026,9 @@ function openRoomModal(editRoom = null) {
   if (titleEl) titleEl.textContent = isEdit ? t("room_edit_title") : t("room_modal_title");
   $("create-room-submit").textContent = isEdit ? t("save") : t("create_room");
   setStatus("room-modal-status", "");
+  $("room-clear-row").hidden = !isEdit;
+  $("room-clear").checked = false;
+  delete $("room-clear").dataset.touched;
   const members = roomMemberCandidates(editRoom);
   $("room-members-list").innerHTML = members.map((m) => {
     const checked = m.checked ? "checked" : "";
@@ -4672,6 +5060,13 @@ function closeRoomModal() {
   setStatus("room-modal-status", "");
 }
 $("new-room-btn").addEventListener("click", () => openRoomModal(null));
+// Ein neues Thema beginnt ohne alten Verlauf. Wer nur einen Tippfehler korrigiert, nimmt den Haken weg.
+$("room-topic").addEventListener("input", () => {
+  const room = state.rooms.find((r) => r.room_id === state.editingRoomId);
+  const box = $("room-clear");
+  if (room && !box.dataset.touched) box.checked = $("room-topic").value.trim() !== (room.topic || "");
+});
+$("room-clear").addEventListener("change", () => { $("room-clear").dataset.touched = "1"; });
 document.addEventListener("click", (ev) => {
   const btn = ev.target.closest?.("[data-crew]");
   if (btn) insertCrewMention(btn.dataset.crew);
@@ -4701,11 +5096,13 @@ $("create-room-submit").addEventListener("click", async () => {
   const members = [...document.querySelectorAll("[data-room-member]:checked")].map((cb) => cb.dataset.roomMember);
   if (!name) { setStatus("room-modal-status", t("err_room_name"), true); return; }
   if (state.editingRoomId) {
+    const clear_history = $("room-clear").checked;
+    if (clear_history && !window.confirm(t("room_clear_confirm").replace("{name}", () => name))) return;
     try {
       setStatus("room-modal-status", t("saving_room"));
       await api(`/v1/rooms/${encodeURIComponent(state.editingRoomId)}/members`, {
         method: "POST",
-        json: { name, topic, members },
+        json: { name, topic, members, clear_history },
       });
       await loadRooms();
       state.lastSidebarHtml = "";
@@ -4751,15 +5148,19 @@ function normalizeSseBuffer(buffer, final = false) {
 async function handleEvent(event, snapshot) {
   if (!authIsCurrent(snapshot)) return;
   if (event.type === "message_updated" && event.message) {
-    if (upsertMessage(event.message)) refreshMessage(event.message);
+    if (upsertMessage(event.message)) { refreshMessage(event.message); renderNotes(); }
     return;
   }
   if (event.type === "rooms") {
     await loadRooms(snapshot);
     return;
   }
-  // "ready" kommt nach jedem Verbinden. So geht kein Antrag aus der Lücke davor verloren.
-  if (event.type === "ready") void loadApprovals(snapshot);
+  // "ready" kommt nach jedem Verbinden. So geht kein Antrag und kein geleerter Raum aus der Lücke davor verloren.
+  if (event.type === "ready") { void loadApprovals(snapshot); void loadRooms(snapshot); void loadNotes(snapshot); }
+  if (event.type === "notes") {
+    await loadNotes(snapshot);
+    return;
+  }
   if (event.type === "approvals") {
     await loadApprovals(snapshot);
     return;

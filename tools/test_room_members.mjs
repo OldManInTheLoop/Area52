@@ -21,7 +21,7 @@ try {
     });
     state.sessions = [
       {session_id:"operator",agent_id:"admin",online:true},
-      agent(1,"Old",false,30),agent(2,"Working",false,3),
+      agent(1,"Old",false,130),agent(2,"Working",false,3),
       agent(3,"A",true),agent(4,"Retired",false),agent(5,"a",false),
       agent(6,"B",true)
     ];

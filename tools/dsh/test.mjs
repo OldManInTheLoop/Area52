@@ -75,4 +75,7 @@ await finish(12,[user('Bitte stopp!')],null);
 await finish(13,join,'dsh');
 await finish(14,[{type:'turn/end',data:{reason:{kind:'error',error:{code:'TRANSPORT'}}}},user('Neuer Auftrag')],'dsh');
 await finish(15,[{type:'turn/end',data:{reason:{kind:'error',error:{code:'AUTH'}}}}],null);
+await finish(16,tool("join",{name:"dsh"},{ok:true,name:"dsh-2"}),"dsh-2");
+await finish(17,[user("@dsh Stop")],"dsh-2");
+await finish(18,[user("@dsh-2 Stop")],null);
 console.log(count,'cases passed');

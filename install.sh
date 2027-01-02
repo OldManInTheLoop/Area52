@@ -623,7 +623,7 @@ cleanup_staging
 mkdir -p "$TARGET_DIR/.staging.public.$STAGE_ID" "$TARGET_DIR/.staging.tools.$STAGE_ID" "$TARGET_DIR/.staging.docs.$STAGE_ID"
 
 cp -rf "$SCRIPT_DIR/public/." "$TARGET_DIR/.staging.public.$STAGE_ID/"
-for f in area52_mcp.py area52_mcp_stdio.py area52_relay.py area52_hook.py area52_wait.py area52_backup.py; do
+for f in area52_mcp.py area52_mcp_stdio.py area52_relay.py area52_hook.py area52_wait.py area52_backup.py codex_receive.py; do
   if [[ -f "$SCRIPT_DIR/tools/$f" ]]; then
     cp -f "$SCRIPT_DIR/tools/$f" "$TARGET_DIR/.staging.tools.$STAGE_ID/$f"
     chmod 755 "$TARGET_DIR/.staging.tools.$STAGE_ID/$f"

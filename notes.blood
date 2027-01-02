@@ -1,0 +1,121 @@
+namespace area52
+
+// Merkliste des Operators. Gespeichert werden nur der eigene Text und die Nummer der
+// Nachricht, nie deren Inhalt. Wird eine Nachricht gelöscht, bleibt hier keine Kopie.
+
+const NOTES_PATH: str = "data/area52_notes.json"
+const MAX_NOTE_LEN: u64 = 4000u64
+const MAX_NOTES: u64 = 1000u64
+
+@derive(std.Json)
+pub struct Note {
+    pub note_id: str,
+    pub text: str = "",
+    pub message_id: str = "",
+    pub created_at: i64,
+    pub done_at: i64 = 0i64,
+}
+
+@derive(std.Json)
+pub struct NoteTable { pub entries: Vec<Note> = [], pub loaded: bool = false }
+
+@derive(std.Json)
+pub struct NoteRequest { pub text: str = "", pub message_id: str = "" }
+
+@derive(std.Json)
+pub struct NoteChange { pub text: Option<str> = .None, pub done: Option<bool> = .None }
+
+@derive(std.Json)
+pub struct NotesResponse { pub notes: Vec<Note> }
+
+@derive(std.Json)
+pub struct NoteResponse { pub note: Note }
+
+priv fn clean_note_text(text: str) -> str fails { ApiError } {
+    let clean: str = text.trim()
+    if clean.len() > MAX_NOTE_LEN { fail ApiError.InvalidRequest {} }
+    clean
+}
+
+// Zu einer Nachricht gibt es höchstens eine offene Notiz. Ein zweiter Klick legt keine weitere an.
+pub fn add_note(mut table: NoteTable, q: NoteRequest, now: i64, fresh: str) -> Note fails { ApiError } {
+    let text: str = clean_note_text(q.text)?
+    if fresh.is_empty() || (text.is_empty() && q.message_id.is_empty()) { fail ApiError.InvalidRequest {} }
+    if !q.message_id.is_empty() {
+        let open_id: str = ""
+        for entry in table.entries {
+            if entry.message_id == q.message_id && entry.done_at == 0i64 { open_id = entry.note_id.clone() }
+        }
+        if !open_id.is_empty() {
+            return change_note(mut table, open_id, NoteChange { text: if text.is_empty() { .None } else { .Some(text) } }, now)?
+        }
+    }
+    if table.entries.len() >= MAX_NOTES { fail ApiError.NotesFull {} }
+    let item = Note { note_id: fresh.clone(), text, message_id: q.message_id.clone(), created_at: now }
+    table.entries.push(item.clone())
+    item
+}
+
+pub fn change_note(mut table: NoteTable, id: str, change: NoteChange, now: i64) -> Note fails { ApiError } {
+    let next: Vec<Note> = []
+    let hit: Option<Note> = .None
+    for entry in table.entries {
+        let item = entry.clone()
+        if item.note_id == id {
+            match change.text {
+                .Some(raw) => {
+                    let text: str = clean_note_text(raw)?
+                    if text.is_empty() && item.message_id.is_empty() { fail ApiError.InvalidRequest {} }
+                    item.text = text
+                },
+                .None => (),
+            }
+            match change.done {
+                .Some(done) => {
+                    if !done { item.done_at = 0i64 } else if item.done_at == 0i64 { item.done_at = now }
+                },
+                .None => (),
+            }
+            hit = .Some(item.clone())
+        }
+        next.push(item)
+    }
+    match hit {
+        .Some(item) => {
+            table.entries = next
+            item
+        },
+        .None => fail ApiError.NoteMissing {},
+    }
+}
+
+pub fn remove_note(mut table: NoteTable, id: str) -> () fails { ApiError } {
+    let next: Vec<Note> = []
+    for entry in table.entries {
+        if entry.note_id != id { next.push(entry.clone()) }
+    }
+    if next.len() == table.entries.len() { fail ApiError.NoteMissing {} }
+    table.entries = next
+}
+
+pub fn load_notes(mut table: NoteTable) -> () needs { std.sys.Fs } fails { ApiError } {
+    if table.loaded { return () }
+    try {
+        if std.sys.Fs.exists(NOTES_PATH)? {
+            let saved: NoteTable = std.json.decode<NoteTable>(std.sys.Fs.read_text(NOTES_PATH)?)?
+            table.entries = saved.entries
+        }
+    } catch {
+        // Eine unlesbare Datei wird nie überschrieben.
+        _ => fail ApiError.Persistence {},
+    }
+    table.loaded = true
+}
+
+pub fn save_notes(table: NoteTable) -> () needs { std.sys.Fs } fails { ApiError } {
+    try {
+        write_atomic_bytes(NOTES_PATH, std.bytes.of_str(std.json.encode(table)))?
+    } catch {
+        _ => fail ApiError.Persistence {},
+    }
+}

@@ -545,6 +545,36 @@ pub fn soft_delete_message(
     updated
 }
 
+// Entfernt alle Nachrichten eines Raums endgültig, Direktnachrichten bleiben.
+// Zurück kommen die Dateien, auf die danach keine Nachricht mehr verweist.
+pub fn clear_room_messages(mut state: MessageState, room_id: str) -> Vec<str> {
+    let removed_files: Vec<str> = []
+    let kept_files: Set<str> = Set.new()
+    let next_order: Vec<str> = []
+    for message_id in state.order.clone() {
+        let found: Option<Message> = state.messages.get_cloned_str(message_id.clone())
+        if found is .Some(message) {
+            if message.room_id == room_id && message.type != MessageType.Direct {
+                for file_id in message.file_ids { removed_files.push(file_id.clone()) }
+                if message.idempotency_key.clone() is .Some(key) {
+                    let _key = state.idempotency.remove(key)
+                }
+                let _acks = state.acks.remove(message_id.clone())
+                let _message = state.messages.remove(message_id.clone())
+            } else {
+                for file_id in message.file_ids { kept_files.insert(file_id.clone()) }
+                next_order.push(message_id.clone())
+            }
+        }
+    }
+    state.order = next_order
+    let unused: Vec<str> = []
+    for file_id in removed_files {
+        if !kept_files.contains(file_id) && !unused.contains(file_id) { unused.push(file_id.clone()) }
+    }
+    unused
+}
+
 priv fn with_message_task_data(
     prev: Message,
     task_status: Option<str>,

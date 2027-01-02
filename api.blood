@@ -26,6 +26,8 @@ pub enum ApiError {
     ApprovalMissing,
     ApprovalClosed,
     ApprovalBusy,
+    NoteMissing,
+    NotesFull,
 }
 
 @derive(std.Json)
@@ -132,6 +134,13 @@ pub struct OperatorLoginResponse {
 }
 
 @derive(std.Json)
+pub struct OperatorSessions {
+    pub sessions: Vec<SessionView>,
+    pub listening: Vec<str>,
+    pub receipts: Vec<PersistedAck>,
+}
+
+@derive(std.Json)
 pub struct SessionsResponse {
     pub sessions: Vec<SessionView>,
 }
@@ -178,6 +187,9 @@ pub struct RoomView {
     pub name: str,
     pub topic: str = "",
     pub members: Vec<str> = [],
+    // Bis zu diesem Cursor wurde der Verlauf geleert. Offene Fenster
+    // verwerfen danach auch Nachrichten, die sie schon geladen haben.
+    pub cleared_through: u64 = 0u64,
 }
 
 @derive(std.Json)
@@ -197,6 +209,7 @@ pub struct UpdateRoomRequest {
     pub name: Option<str> = .None,
     pub topic: Option<str> = .None,
     pub members: Option<Vec<str>> = .None,
+    pub clear_history: bool = false,
 }
 
 @derive(std.Json)

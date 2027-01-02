@@ -44,7 +44,9 @@ function accept(state, {type, data}) {
     state.name = null;
     return;
   }
-  state.name = call.name;
+  // Area52 may allocate a suffix when another window is already using the requested name.
+  state.name = call.join && typeof value.name === "string" && value.name.trim()
+    ? value.name.trim() : call.name;
   state.reminded = null;
 }
 

@@ -88,6 +88,8 @@ def rpc(args, key, deadline, **params):
             result = json.loads(response.read())["result"]
             data = result["structuredContent"]
             if result["isError"]:
+                if data.get("nicht_weckbar"):
+                    raise Denied(data["error"])
                 if data.get("abgeloest"):
                     raise Denied("Sitzung abgelöst. Den Befehl des aktiven Fensters verwenden.")
                 if "403" in data.get("error", ""):
@@ -140,7 +142,7 @@ def listen(args):
         if state and state["identity"] != identity:
             raise WaitError("Lesestand gehört zu einem anderen Fenster.")
         generation = args.generation or state.get("generation")
-        ready = rpc(args, key, deadline, stand_abfragen=True, generation=generation)
+        ready = rpc(args, key, deadline, stand_abfragen=True, generation=generation, unbegrenzt=not args.timeout)
         if ready["status"] != "ready":
             raise WaitError("MCP unterstützt den gemeinsamen Zuhörer noch nicht.")
         current = ready["generation"]

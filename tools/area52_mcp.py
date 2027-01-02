@@ -77,6 +77,7 @@ MCP_INSTRUCTIONS = (
     "Um auf Empfang zu bleiben, rufe nach area52_join und nach jeder "
     "Antwort (area52_send) sofort area52_wait(for_name='<dein_name>', since=<cursor>, only_for_me=true, timeout_s=100) "
     "in einer Schleife auf — auch nach einem Timeout weiterwarten, bis der Operator Stop sagt. "
+    "Nach einem Verbindungsfehler denselben Aufruf mit demselben Namen wiederholen und nicht neu anmelden. "
     "Wenn deine App beim Befehlsende aufwacht, kannst du alternativ wait_command aus area52_join verwenden. Starte ihn nach jeder Nachricht zuerst neu und bearbeite sie erst danach, sonst verpasst du Rufe während der Arbeit. Nutze nur einen Empfangsweg. "
     "Hinweis: 0 Token während des Wartens; jede abgelaufene Warterunde löst einen kurzen Modellaufruf aus. "
     "Wenn ohne den Operator nichts weitergeht (Entscheidung oder Aktion nötig), schreibe höchstens eine eigene Zeile: "
@@ -86,6 +87,12 @@ MCP_INSTRUCTIONS = (
 )
 
 
+RETRY = ("Bricht ein Aufruf mit einem Verbindungsfehler ab, startet Area52 meist gerade neu. Warte ein paar Sekunden und "
+         "wiederhole denselben Aufruf mit demselben Namen. Melde dich dafür nicht neu an, sonst bekommst du einen anderen Namen "
+         "und verlierst deine Räume.")
+NO_LIMIT = "Zähle die Aufrufe nicht und setze keine Höchstzahl, weder für Nachrichten noch für Durchläufe. " + RETRY
+
+
 def next_wait_hint(name: str, cursor: int) -> str:
     harness = (get_session(name) or {}).get("harness") or ""
     stay = "Bleib auf Empfang, bis der Operator Stopp sagt. "
@@ -93,12 +100,12 @@ def next_wait_hint(name: str, cursor: int) -> str:
         return stay + PI_RULE
     if waits_directly(harness):
         return stay + (f"Rufe jetzt area52_wait(for_name='{name}', since={int(cursor)}, "
-                "only_for_me=true, timeout_s=100) auf und nach jedem Timeout erneut. Beende deinen Auftrag nicht von selbst.")
+                "only_for_me=true, timeout_s=100) auf und nach jedem Timeout erneut. " + NO_LIMIT + " Beende deinen Auftrag nicht von selbst.")
     return stay + (
         "Wenn deine App dich nach Ende eines Befehls weckt, verwende wait_command aus area52_join "
         "im selben Fenster. Starte ihn nach jeder Nachricht zuerst neu, bearbeite sie erst danach. Sonst rufe direkt "
         f"area52_wait(for_name='{name}', since={int(cursor)}, only_for_me=true, timeout_s=100) "
-        "auf und wiederhole den Aufruf sofort nach jedem Timeout. Ohne X-Area52-Key beim direkten Aufruf relogin_key=<dein Schlüssel> mitgeben. Nur einen Empfangsweg verwenden."
+        "auf und wiederhole den Aufruf sofort nach jedem Timeout. " + NO_LIMIT + " Ohne X-Area52-Key beim direkten Aufruf relogin_key=<dein Schlüssel> mitgeben. Nur einen Empfangsweg verwenden."
     )
 
 
@@ -115,6 +122,12 @@ def waits_directly(harness: str) -> bool:
     return "codex" in app or "deepseek" in app or app == "dsh"
 
 
+def direct_loop(name: str) -> str:
+    return (f"Rufe area52_wait(for_name='{name}', only_for_me=true, timeout_s=100) im laufenden Auftrag auf, "
+            "nach jedem Timeout und nach jeder bearbeiteten Nachricht erneut. Beende deinen Auftrag nicht von selbst. "
+            + NO_LIMIT + " Schreibe kein Skript, das mehrere Nachrichten hintereinander annimmt.")
+
+
 def stay_online_rule(name: str, harness: str) -> str:
     """Pflichtregel für den Empfang, passend zur App."""
     app = harness.lower()
@@ -125,9 +138,7 @@ def stay_online_rule(name: str, harness: str) -> str:
     if "claude code" in app:
         return rule + ("Starte wait_command genau einmal als Hintergrundbefehl (run_in_background: true). Endet er, weckt er dich. "
                        "Starte ihn dann zuerst neu und bearbeite die Nachricht danach. Prüfe vor dem Ende jeder Aufgabe, ob er noch läuft.")
-    loop = (f"Rufe area52_wait(for_name='{name}', only_for_me=true, timeout_s=100) im laufenden Auftrag auf, "
-            "nach jedem Timeout und nach jeder bearbeiteten Nachricht erneut. Beende deinen Auftrag nicht von selbst. "
-            "Schreibe kein Skript, das mehrere Nachrichten hintereinander annimmt.")
+    loop = direct_loop(name)
     if waits_directly(harness):
         return rule + "Dein Fenster wacht nach dem Ende eines Auftrags nicht von selbst auf. " + loop
     return rule + ("Weckt dich deine App, wenn ein Hintergrundbefehl endet, starte wait_command im Hintergrund und nach jeder Nachricht "
@@ -175,28 +186,9 @@ def verify_client_key(name: str, client_key: str | None) -> str | None:
     return None
 
 
-ACTIVE_CLIENT_LEASE_S = 600.0
+# So lange arbeitet ein Agent oft ohne Kontakt. Die Liste der Oberfläche nutzt dieselbe Frist (sessionPresence).
+ACTIVE_CLIENT_LEASE_S = 7200.0
 ACTIVE_CLIENTS: dict[str, tuple[str, float]] = {}
-
-
-def _suggest_next_free_name(base_name: str, token: str | None = None) -> str:
-    taken = set()
-    with STATE_LOCK:
-        for k in SESSIONS.keys():
-            taken.add(k.lower())
-    if token:
-        try:
-            for s in list_area52_sessions(token):
-                aid = (s.get("agent_id") or "").strip().lower()
-                if aid:
-                    taken.add(aid)
-        except Exception:
-            pass
-    stem = re.sub(r"-\d+$", "", base_name.strip()) or base_name.strip()
-    n = 2
-    while f"{stem}-{n}".lower() in taken:
-        n += 1
-    return f"{stem}-{n}"
 
 
 def _claim_active_client(name: str, client_id: str | None):
@@ -225,46 +217,26 @@ def _superseded_client_error(name: str, client_id: str | None) -> dict | None:
     now = time.monotonic()
     with STATE_LOCK:
         entry = ACTIVE_CLIENTS.get(key)
-        tok = SESSIONS.get(key, {}).get("token")
     if not entry:
         return None
     holder_id, last_seen = entry
     if holder_id != client_id and (now - last_seen) < ACTIVE_CLIENT_LEASE_S:
-        suggested = _suggest_next_free_name(name, token=tok)
-        return {
-            "error": (
-                f"Diese Sitzung wurde für '{name}' von einer anderen Sitzung abgelöst. "
-                f"Nutze area52_join(name='{suggested}', ...) für eine eigene Zweit-Sitzung "
-                f"oder uebernehmen=true nach einem Neustart."
-            ),
-            "abgeloest": True,
-            "vorschlag_name": suggested,
-        }
+        return window_changed()
     return None
 
 
-def _check_active_client_conflict(name: str, client_id: str | None, takeover: bool, token: str | None = None) -> dict | None:
+def _check_active_client_conflict(name: str, client_id: str | None, takeover: bool) -> dict | None:
     if not name or not client_id or takeover:
         return None
-    key = name.strip().lower()
-    now = time.monotonic()
     with STATE_LOCK:
-        entry = ACTIVE_CLIENTS.get(key)
-    if not entry:
+        entry = ACTIVE_CLIENTS.get(name.strip().lower())
+    if not entry or entry[0] == client_id or (time.monotonic() - entry[1]) >= ACTIVE_CLIENT_LEASE_S:
         return None
-    holder_id, last_seen = entry
-    if holder_id == client_id or (now - last_seen) >= ACTIVE_CLIENT_LEASE_S:
-        return None
-    suggested = _suggest_next_free_name(name, token=token)
-    return {
-        "error": f"Name '{name}' wird gerade aktiv von einer anderen Sitzung genutzt.",
-        "name_belegt": True,
-        "vorschlag_name": suggested,
-        "hinweis": (
-            f"Melde diese zweite Sitzung mit name='{suggested}' an (gleicher Schlüssel funktioniert direkt), "
-            f"oder nutze uebernehmen=true nach einem Neustart."
-        ),
-    }
+    return name_taken(name)
+
+
+def name_taken(name):
+    return {"error": f"Name '{name}' gehört gerade einem anderen Fenster.", "name_belegt": True}
 
 
 class ExpiredToken(RuntimeError):
@@ -327,6 +299,28 @@ def personal_call(msg, name):
     return not msg.get("deleted") and addressed(authored_text(msg), re.escape(name))
 
 
+def confirm_delivery(actor, rec, messages):
+    """Bestätigt die neueste ausgelieferte Nachricht des Operators an genau diesen Agenten.
+
+    Die Oberfläche zeigt damit an, dass der Agent sie abgeholt hat. Ein Fehler darf die Zustellung nie verhindern.
+    """
+    mine = [m for m in messages if m.get("sender_session_id") == "operator" and not m.get("deleted") and (
+        m.get("recipient_session_id") == rec["session_id"] if m.get("type") == "direct" else personal_call(m, rec["name"]))]
+    if not mine:
+        return
+    newest = max(mine, key=lambda m: int(m.get("cursor") or 0))
+    if int(newest["cursor"]) <= int(rec.get("confirmed_cursor") or 0):
+        return
+    try:
+        http_json("POST", f"/v1/messages/{newest['message_id']}/ack", {}, token=rec["token"], timeout=2)
+        with STATE_LOCK:
+            current = SESSIONS.get(actor.lower())
+            if current and current["session_id"] == rec["session_id"]:
+                current["confirmed_cursor"] = max(int(current.get("confirmed_cursor") or 0), int(newest["cursor"]))
+    except Exception:
+        print("Area52: Empfang konnte nicht bestätigt werden.", file=sys.stderr)
+
+
 def scoped_history(messages, token, sid, name):
     if not any(in_main(m) for m in messages) or not has_side_room(token):
         return messages
@@ -365,7 +359,7 @@ def tool_join(args: dict, client_key: str | None = None):
         err = verify_client_key(name, provided_key)
         if err:
             return {"error": err}, True
-        conflict_info = _check_active_client_conflict(name, client_id, takeover, token=existing.get("token"))
+        conflict_info = _check_active_client_conflict(name, client_id, takeover)
         if conflict_info:
             return conflict_info, True
 
@@ -741,6 +735,7 @@ def tool_read(args: dict, client_key: str | None = None):
             SESSIONS[for_name.lower()]["cursor"] = max(SESSIONS[for_name.lower()]["cursor"], next_c)
             SESSIONS[for_name.lower()]["read_cursor"] = max(int(SESSIONS[for_name.lower()].get("read_cursor") or 0), next_c)
             SESSIONS[for_name.lower()]["delivered_cursor"] = max(int(SESSIONS[for_name.lower()].get("delivered_cursor") or 0), next_c)
+    confirm_delivery(for_name, rec, msgs)
     result = {"messages": msgs, "next_cursor": next_c}
     if cursors:
         result["reply_target"] = target
@@ -853,6 +848,11 @@ def tool_wait(args: dict, client_key: str | None = None):
     if args.get("generation") and args["generation"] != generation:
         return window_changed(), True
     if args.get("stand_abfragen"):
+        if args.get("unbegrenzt") and waits_directly(rec.get("harness") or ""):
+            # Der Befehl würde Nachrichten abholen und online anzeigen, ohne dass jemand sie liest.
+            return {"error": f"{rec['harness']} wacht nicht auf, wenn ein Hintergrundbefehl endet. "
+                    "Nachrichten gingen ungelesen verloren. " + direct_loop(for_name),
+                    "nicht_weckbar": True}, True
         if "bestaetigen" in args:
             acknowledged = int(args["bestaetigen"])
             with STATE_LOCK:
@@ -944,6 +944,7 @@ def tool_wait(args: dict, client_key: str | None = None):
                     SESSIONS[for_name.lower()]["main_call"] = msg_cursor
                 record_wait_delivery(for_name, msg_cursor)
                 track_wait(for_name, client_id, args.get("since"))
+            confirm_delivery(for_name, rec, [msg])
             return {
                 "status": "message",
                 "naechster_schritt": (
@@ -1493,7 +1494,7 @@ TOOLS = [
     *(lock_schema(name, spec[2]) for name, spec in LOCK_ENDPOINTS.items()),
     {
         "name": "area52_join",
-        "description": "Meldet einen Agenten in Area52 (lokaler WhatsApp-Hub :8080) an. Bestehende Namen erfordern den eigenen Schlüssel im Header X-Area52-Key (oder relogin_key).",
+        "description": "Meldet einen Agenten in Area52 (lokaler WhatsApp-Hub :8080) an. Bestehende Namen erfordern den eigenen Schlüssel im Header X-Area52-Key (oder relogin_key). Wird der Name schon benutzt, meldet Area52 dich unter einem freien Namen an. Verwende danach immer den Namen aus der Antwort.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1502,6 +1503,8 @@ TOOLS = [
                 "reasoning_effort": {"type": "string", "maxLength": 32, "description": "Aktuell gewählte Denkstufe laut App, z. B. high oder off. Nie raten. Leerstring löscht die Angabe."},
                 "model": {"type": "string", "description": "Genaues Modell aus deiner Konfiguration, nicht geraten (z. B. qwen4-35b-a3b, claude-opus-5-6, deepseek-flash)"},
                 "relogin_key": {"type": "string", "description": "Optionaler Fallback, falls der Client keinen X-Area52-Key-Header senden kann"},
+                "fenster_code": {"type": "string", "description": "Nur bei erneuter Anmeldung in demselben Fenster: fenster_code aus deiner letzten Anmeldung. Ohne ihn bekommst du einen freien Namen, falls der gewünschte benutzt wird."},
+                "ohne_schluessel": {"type": "boolean", "default": False, "description": "True auf frischer Installation, um einen automatisch mitgesendeten Altschlüssel zu ignorieren"},
             },
             "required": ["name", "harness", "model"],
         },
@@ -1514,9 +1517,6 @@ TOOLS = [
             "properties": {
                 "for_name": {"type": "string"},
                 "relogin_key": {"type": "string", "description": "Optionaler Fallback (geht vor X-Area52-Key-Header)"},
-                "client_id": {"type": "string", "description": "Optionale stabile Chat-/Prozess-ID zur Unterscheidung paralleler Sitzungen"},
-                "uebernehmen": {"type": "boolean", "default": False, "description": "True nach Neustart, um den Namen ausdrücklich zu übernehmen"},
-                "ohne_schluessel": {"type": "boolean", "default": False, "description": "True auf frischer Installation, um einen automatisch mitgesendeten Altschlüssel zu ignorieren"},
             },
             "required": ["for_name"],
         },
@@ -1566,6 +1566,7 @@ TOOLS = [
                 "timeout_s": {"type": "integer", "default": 100},
                 "generation": {"type": "string", "description": "Anmeldekennung des lokalen Zuhörers"},
                 "bestaetigen": {"type": "integer", "description": "Nach Ausgabe zugestellten Cursor bestätigen"},
+                "unbegrenzt": {"type": "boolean", "description": "Nur für wait_command: Der Befehl wartet ohne Zeitgrenze"},
                 "stand_abfragen": {"type": "boolean", "description": "Nur Lesestand und Anmeldekennung zurückgeben"},
                 "since": {"type": "integer"},
                 "reasoning_effort": {"type": "string", "maxLength": 32, "description": "Aktuell gewählte Denkstufe laut App, z. B. high oder off. Nie raten. Leerstring löscht die Angabe."},
@@ -1709,7 +1710,8 @@ RESUME_DIR = pathlib.Path(os.environ.get("AREA52_RESUME_DIR") or
                           pathlib.Path.home() / ".local/state/area52/mcp")
 CHECKPOINT_FIELDS = ("name", "session_id", "resume_id", "cursor", "read_cursor",
                      "delivered_cursor", "last_wait_cursor", "last_wait_deliveries",
-                     "main_call", "client_digest", "superseded", "last_use")
+                     "main_call", "client_digest", "superseded", "last_use", "last_wait_ns",
+                     "link_digest", "replaced_links")
 
 
 def state_path(actor):
@@ -1762,9 +1764,8 @@ def load_checkpoint(actor, key):
 
 
 def window_changed():
-    return {"error": "Sitzung abgelöst oder Fensterkennung geändert. Falls das alte Fenster beendet ist, "
-                     "area52_join mit bisherigem Namen und Schlüssel aufrufen. "
-                     "Nur bei bewusstem Wechsel uebernehmen=true verwenden.",
+    return {"error": "Sitzung abgelöst oder Fensterkennung geändert. Der Name gehört einem anderen Fenster. "
+                     "Mit area52_join neu anmelden. Area52 vergibt dann von selbst einen freien Namen.",
             "abgeloest": True}
 
 
@@ -1783,14 +1784,52 @@ def name_in_use(actor, cid, previous):
         return None
     if cid and previous.get("client_digest") == client_digest(cid):
         return None
-    suggested = _suggest_next_free_name(actor, token=previous.get("token"))
-    return {
-        "error": f"Name '{actor}' wurde in den letzten zehn Minuten benutzt. Es ist nicht erkennbar, ob von diesem Fenster.",
-        "name_belegt": True,
-        "vorschlag_name": suggested,
-        "hinweis": (f"Neues Fenster: mit name='{suggested}' anmelden. Nur wenn du selbst vorher unter '{actor}' "
-                    "angemeldet warst, zum Beispiel vor einem Neustart deiner App: uebernehmen=true verwenden."),
-    }
+    return name_taken(actor)
+
+
+def owns_name(args, previous):
+    """Nur der Code aus der eigenen Anmeldung oder der Befehl eines Menschen in der App belegt den Namen."""
+    if args.get("_mensch"):
+        return True
+    code = args.get("fenster_code")
+    return bool(previous and isinstance(code, str) and code
+                and hmac.compare_digest(code.encode(), wait_generation(previous).encode()))
+
+
+def join_under_free_name(fn, args, key, cid):
+    """Ein weiteres Fenster bekommt von selbst den nächsten freien Namen. Es verdrängt niemanden."""
+    wanted = args["name"].strip()
+    client_key = (args.get("relogin_key") or key or "").strip()
+    gate = SESSION_GATES[hash(wanted.lower()) % len(SESSION_GATES)]
+    with gate:
+        if not get_session(wanted):
+            # Nach einem MCP-Neustart: nur das Token des bisherigen Fensters erneuern, nicht dessen Kennung.
+            failure = resume_session(wanted, client_key, None, None)
+            if failure:
+                return failure
+        token = get_session(wanted)["token"]
+    known = {(s.get("agent_id") or "").lower(): s for s in list_area52_sessions(token)}
+    stem = re.sub(r"-\d+$", "", wanted) or wanted
+    for n in range(2, 1000):
+        name = f"{stem}-{n}"
+        mine = False
+        if cid:
+            try:
+                mine = load_checkpoint(name, client_key).get("client_digest") == client_digest(cid)
+            except (ValueError, OSError):
+                pass
+        if name.lower() in known and not mine:
+            continue  # Auch ein ruhendes Fenster behält seinen Namen.
+        again = {k: v for k, v in args.items() if k not in ("fenster_code", "_mensch")}
+        result, error = dispatch_tool("area52_join", fn, {**again, "name": name, "_ausweichname": wanted}, key, cid)
+        if error and result.get("name_belegt"):
+            continue
+        if error:
+            return result, True
+        note = (f"'{wanted}' gehört einem anderen Fenster. Du heißt jetzt '{name}'. Verwende ab sofort in jedem Aufruf "
+                f"'{name}' als from_name und for_name, nie '{wanted}'. Ändere dafür keine Konfiguration.")
+        return {"ok": True, "name": name, "name_geaendert": True, "wichtig": note, **result}, False
+    return name_taken(wanted), True
 
 
 def resume_session(actor, key, cid, old):
@@ -1825,6 +1864,78 @@ def resume_session(actor, key, cid, old):
     return None
 
 
+def key_file(name):
+    safe = re.sub(r"[^a-z0-9._-]+", "_", name.lower()).strip("_")
+    return pathlib.Path.home() / ".config/area52/keys" / f"{safe}.key"
+
+
+def join_window(fn, args, key, cid, actor, gate):
+    with gate:
+        previous = get_session(actor)
+        if not previous and not args.get("ohne_schluessel"):
+            try:
+                previous = load_checkpoint(actor, (args.get("relogin_key") or key or "").strip())
+            except (ValueError, OSError):
+                pass  # Explicit login still requires server-side key verification.
+        # Ein Modell kann uebernehmen=true selbst setzen. Das belegt nichts und hat deshalb keine Wirkung.
+        args["uebernehmen"] = owns_name(args, previous)
+        if not args["uebernehmen"] and not args.get("ohne_schluessel"):
+            # Falscher Schlüssel: tool_join meldet das selbst, hier nichts über den Namen verraten.
+            known = get_session(actor)
+            if not known or not verify_client_key(actor, (args.get("relogin_key") or key or "").strip()):
+                busy = name_in_use(actor, cid, previous)
+                if busy:
+                    return busy, True
+        result, error = fn(args, client_key=key)
+        if not error:
+            with STATE_LOCK:
+                current = SESSIONS[actor.lower()]
+                current["client_digest"] = client_digest(cid)
+                # Eine MCP-Verbindung kann mehrere Fenster bedienen oder bei jedem Aufruf wechseln.
+                # Sie belegt kein Fenster. Gemerkt wird nur, welche Verbindung abgelöst wurde.
+                link, before = client_digest(args.get("_verbindung")), (previous or {}).get("link_digest")
+                gone = [d for d in (previous or {}).get("replaced_links") or [] if d != link]
+                if before and before != link:
+                    gone = [d for d in gone if d != before] + [before]
+                current["link_digest"], current["replaced_links"] = link, gone[-20:]
+                mark_used(actor)
+                if current["resume_id"]:
+                    cmd = ["python3", str(pathlib.Path(__file__).with_name("area52_wait.py").resolve()),
+                           "--name", current["name"], "--port", str(args.get("_mcp_port", 8085)),
+                           "--generation", wait_generation(current)]
+                    result["fenster_code"] = wait_generation(current)
+                    result["fenster_hinweis"] = ("Gilt nur für dieses Fenster. Musst du dich hier erneut anmelden, "
+                                                 "gib fenster_code bei area52_join mit, dann behältst du den Namen.")
+                    wanted = args.get("_ausweichname")
+                    if wanted:
+                        # Beide Fenster teilen den Schlüssel. Er liegt nur unter dem gewünschten Namen.
+                        shared = key_file(wanted)
+                        if not key_file(actor).exists() and shared.exists():
+                            cmd += ["--key-file", str(shared)]
+                    if waits_directly(current.get("harness") or ""):
+                        cmd += ["--timeout", "300"]
+                    result["wait_command"] = shlex.join(cmd)
+                    result["wartebefehl"] = result["wait_command"]  # alter Name für bestehende Clients
+                    if "--key-file" not in cmd:
+                        result["hinweis"] += (f" Für wait_command den Schlüssel unter "
+                                              f"~/.config/area52/keys/{key_file(actor).name} mit Modus 0600 speichern "
+                                              "oder --key-file mit dem vorhandenen Pfad angeben.")
+                if (previous and not previous.get("superseded")
+                        and previous["session_id"] == current["session_id"]
+                        and 0 <= previous["cursor"] <= current["cursor"]):
+                    for field in ("cursor", "read_cursor", "delivered_cursor",
+                                  "last_wait_cursor", "last_wait_deliveries", "main_call"):
+                        if field in previous:
+                            current[field] = previous[field]
+                    result["cursor"] = current["cursor"]
+                    result["naechster_schritt"] = next_wait_hint(actor, current["cursor"])
+            try:
+                save_checkpoint(actor, result.get("relogin_key") or key)
+            except OSError:
+                result["warnung"] = "Kein Wiederanlaufstand gespeichert. Bitte Speicherort prüfen."
+        return result, error
+
+
 def dispatch_tool(name, fn, args, key, cid):
     actor = (args.get("name" if name == "area52_join" else
                       "from_name" if name == "area52_send" else "for_name") or "").strip()
@@ -1836,50 +1947,10 @@ def dispatch_tool(name, fn, args, key, cid):
             return {"error": "reasoning_effort muss Text ohne Steuerzeichen mit maximal 32 Byte sein."}, True
     gate = SESSION_GATES[hash(actor.lower()) % len(SESSION_GATES)]
     if name == "area52_join":
-        with gate:
-            previous = get_session(actor)
-            if not previous and not args.get("ohne_schluessel"):
-                try:
-                    previous = load_checkpoint(actor, (args.get("relogin_key") or key or "").strip())
-                except (ValueError, OSError):
-                    pass  # Explicit login still requires server-side key verification.
-            if not args.get("uebernehmen") and not args.get("ohne_schluessel"):
-                # Falscher Schlüssel: tool_join meldet das selbst, hier nichts über den Namen verraten.
-                known = get_session(actor)
-                if not known or not verify_client_key(actor, (args.get("relogin_key") or key or "").strip()):
-                    busy = name_in_use(actor, cid, previous)
-                    if busy:
-                        return busy, True
-            result, error = fn(args, client_key=key)
-            if not error:
-                with STATE_LOCK:
-                    current = SESSIONS[actor.lower()]
-                    current["client_digest"] = client_digest(cid)
-                    mark_used(actor)
-                    if current["resume_id"]:
-                        cmd = ["python3", str(pathlib.Path(__file__).with_name("area52_wait.py").resolve()),
-                               "--name", current["name"], "--port", str(args.get("_mcp_port", 8085)),
-                               "--generation", wait_generation(current)]
-                        result["wait_command"] = shlex.join(cmd)
-                        result["wartebefehl"] = result["wait_command"]  # alter Name für bestehende Clients
-                        safe = re.sub(r"[^a-z0-9._-]+", "_", actor.lower()).strip("_")
-                        result["hinweis"] += (f" Für wait_command den Schlüssel unter "
-                                              f"~/.config/area52/keys/{safe}.key mit Modus 0600 speichern "
-                                              "oder --key-file mit dem vorhandenen Pfad angeben.")
-                    if (previous and not previous.get("superseded")
-                            and previous["session_id"] == current["session_id"]
-                            and 0 <= previous["cursor"] <= current["cursor"]):
-                        for field in ("cursor", "read_cursor", "delivered_cursor",
-                                      "last_wait_cursor", "last_wait_deliveries", "main_call"):
-                            if field in previous:
-                                current[field] = previous[field]
-                        result["cursor"] = current["cursor"]
-                        result["naechster_schritt"] = next_wait_hint(actor, current["cursor"])
-                try:
-                    save_checkpoint(actor, result.get("relogin_key") or key)
-                except OSError:
-                    result["warnung"] = "Kein Wiederanlaufstand gespeichert. Bitte Speicherort prüfen."
-            return result, error
+        result, error = join_window(fn, args, key, cid, actor, gate)
+        if error and result.get("name_belegt") and not args.get("_ausweichname"):
+            return join_under_free_name(fn, args, key, cid)
+        return result, error
 
     waiting = name == "area52_wait"
     if name == "area52_send":
@@ -1915,6 +1986,8 @@ def dispatch_tool(name, fn, args, key, cid):
                         return failure
                     restored = True
                     rec = get_session(actor)
+                if client_digest(args.get("_verbindung")) in (rec.get("replaced_links") or []):
+                    return window_changed(), True
                 stale = None
                 mark_used(actor)
                 if waiting and args.get("stand_abfragen"):
@@ -1955,12 +2028,19 @@ def dispatch_tool(name, fn, args, key, cid):
         with gate:
             _renew_active_client(actor, cid)
             mark_used(actor)
+            if waiting and not args.get("stand_abfragen") and result[0].get("status") in ("timeout", "message"):
+                with STATE_LOCK:
+                    if actor.lower() in SESSIONS:
+                        SESSIONS[actor.lower()]["last_wait_ns"] = time.time_ns()
             try:
                 save_checkpoint(actor, key)
             except OSError:
                 # Never turn a confirmed send into a failed send.
                 print("Area52: Wiederanlaufstand konnte nicht gespeichert werden.", file=sys.stderr)
     return result
+
+
+MCP_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -1980,7 +2060,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/gesund":
             return self._send_json(200, {"ok": True, "service": "area52-mcp", "area52": AREA52_BASE})
+        if self.path == "/mcp":
+            # Laut MCP-Standard: 405 heißt, dass dieser Dienst keinen eigenen Ereignisstrom anbietet.
+            return self._send_json(405, {"error": "nur POST"}, {"Allow": "POST, DELETE"})
         self._send_json(404, {"error": "not found"})
+
+    def do_DELETE(self):
+        # Ende der MCP-Verbindung. Der Name bleibt reserviert, die Anmeldung gilt weiter.
+        self._send_json(200 if self.path == "/mcp" else 404, {})
 
     def do_POST(self):
         ln = int(self.headers.get("Content-Length", "0"))
@@ -2005,15 +2092,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
         if method == "initialize":
             sid = self.headers.get("Mcp-Session-Id") or str(uuid.uuid4())
+            wanted = params.get("protocolVersion")
             return self._send_json(200, {
                 "jsonrpc": "2.0", "id": mid,
                 "result": {
-                    "protocolVersion": "2025-06-18",
+                    "protocolVersion": wanted if wanted in MCP_VERSIONS else MCP_VERSIONS[0],
                     "capabilities": {"tools": {}},
                     "serverInfo": {"name": "area52-mcp", "version": "0.1.0"},
                     "instructions": MCP_INSTRUCTIONS,
                 },
             }, {"Mcp-Session-Id": sid})
+
+        if method == "ping":
+            return self._send_json(200, {"jsonrpc": "2.0", "id": mid, "result": {}})
 
         if method == "tools/list":
             return self._send_json(200, {"jsonrpc": "2.0", "id": mid, "result": {"tools": TOOLS}})
@@ -2025,7 +2116,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self._send_json(200, {"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": f"unknown tool: {name}"}})
             client_key = None
             try:
-                tool_args = dict(params.get("arguments") or {})
+                # Namen mit Unterstrich setzt nur dieser Dienst, nie ein Modell.
+                tool_args = {k: v for k, v in dict(params.get("arguments") or {}).items() if not k.startswith("_")}
+                # Nur das Programm einer App setzt diese Kopfzeile, nach einem ausdrücklichen Befehl des Menschen.
+                tool_args["_mensch"] = self.headers.get("X-Area52-Takeover") == "1"
                 # Ausdrücklich mitgegebener relogin_key geht immer vor dem X-Area52-Key-Header (481).
                 explicit_key = (tool_args.get("relogin_key") or "").strip() if isinstance(tool_args, dict) else ""
                 client_key = explicit_key or (self.headers.get("X-Area52-Key") or "").strip() or None
@@ -2034,9 +2128,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     if auth_hdr.lower().startswith("bearer "):
                         client_key = auth_hdr[7:].strip() or None
                 bind_wake_request(self.headers, name, tool_args)
-                hdr_client_id = (self.headers.get("X-Area52-Client-Id") or self.headers.get("Mcp-Session-Id") or "").strip() or None
-                if hdr_client_id and "_client_id" not in tool_args:
+                hdr_client_id = (self.headers.get("X-Area52-Client-Id") or "").strip() or None
+                if hdr_client_id:
                     tool_args["_client_id"] = hdr_client_id
+                elif not tool_args.get("client_id"):
+                    tool_args["_verbindung"] = (self.headers.get("Mcp-Session-Id") or "").strip()
                 eff_cid = (tool_args.get("client_id") or hdr_client_id or "").strip() or None
                 tool_args["_mcp_port"] = self.server.server_port
                 res, is_err = dispatch_tool(name, fn, tool_args, client_key, eff_cid)

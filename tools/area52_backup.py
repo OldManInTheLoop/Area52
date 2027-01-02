@@ -30,7 +30,7 @@ import zlib
 FORMAT_VERSION = 1
 CHECK_CAPABILITY_MARKER = b"area52-check-v1"
 SAFE_FILE_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
-ALLOWED_DATA_JSON = ("data/area52.json", "data/area52_rooms.json", "data/area52_settings.json")
+ALLOWED_DATA_JSON = ("data/area52.json", "data/area52_rooms.json", "data/area52_settings.json", "data/area52_notes.json")
 FORBIDDEN_NAMES = ("operator_code.json", ".key", ".pid", ".log", "relay_status.json")
 ALLOWED_STATE_KEYS = {
     "schema_version", "next_serial", "next_file_serial", "next_cursor",
@@ -61,7 +61,8 @@ ALLOWED_TASK_APPROVAL_KEYS = {
 }
 ALLOWED_FILE_KEYS = {"file_id", "filename", "content_type", "size", "owner_session_id", "created_at"}
 ALLOWED_ROOMS_KEYS = {"next_room_serial", "rooms"}
-ALLOWED_ROOM_ITEM_KEYS = {"room_id", "name", "topic", "members"}
+ALLOWED_ROOM_ITEM_KEYS = {"room_id", "name", "topic", "members", "cleared_through"}
+ALLOWED_NOTE_KEYS = {"note_id", "text", "message_id", "created_at", "done_at"}
 ALLOWED_SETTINGS_KEYS = {"allowlist_enabled", "allowed_agents", "librarian_enabled", "enabled_plugins"}
 INCLUDED_SESSION_FIELDS = [
     "session_id",
@@ -79,7 +80,7 @@ INCLUDED_SESSION_FIELDS = [
 ]
 PRIVACY_NOTICE = (
     "HINWEIS / NOTICE: Diese Sicherung enthält alle öffentlichen und privaten Direktnachrichten, "
-    "Räume und Anhänge. Nicht enthalten sind Operator-Zugangsdaten (operator_code.json), "
+    "Räume, Anhänge und die Merkliste. Nicht enthalten sind Operator-Zugangsdaten (operator_code.json), "
     "Sitzungstokens und Agenten-Schlüsseldateien (~/.config/area52/keys)."
 )
 
@@ -238,6 +239,8 @@ def _sanitize_area52_json(raw: bytes) -> tuple[bytes, dict[str, int]]:
     for s in doc["sessions"]:
         if not isinstance(s, dict):
             raise BackupError("Ungültiger Sitzungseintrag in area52.json.")
+        # Die Wiederaufnahme-Kennung gilt nur für laufende Fenster und gehört nicht in eine Sicherung.
+        s.pop("resume_id", None)
         _check_allowed_keys(s, ALLOWED_SESSION_KEYS, "sessions[]")
         if isinstance(s.get("avatar"), dict):
             _check_allowed_keys(s["avatar"], ALLOWED_AVATAR_KEYS, "sessions[].avatar")
@@ -345,6 +348,21 @@ def _validate_strict_rooms(raw: bytes) -> bytes:
     return raw
 
 
+def _validate_strict_notes(raw: bytes) -> bytes:
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+    except Exception as e:
+        raise BackupError(f"data/area52_notes.json ist kein gültiges JSON: {e}") from None
+    if not isinstance(doc, dict) or not isinstance(doc.get("entries"), list):
+        raise BackupError("data/area52_notes.json muss eine Liste 'entries' enthalten.")
+    _check_allowed_keys(doc, {"entries", "loaded"}, "data/area52_notes.json")
+    for note in doc["entries"]:
+        if not isinstance(note, dict) or not isinstance(note.get("note_id"), str) or not isinstance(note.get("created_at"), int):
+            raise BackupError("Ungültiger Eintrag in data/area52_notes.json.")
+        _check_allowed_keys(note, ALLOWED_NOTE_KEYS, "entries[]")
+    return raw
+
+
 def _validate_strict_settings(raw: bytes) -> bytes:
     try:
         doc = json.loads(raw.decode("utf-8"))
@@ -410,6 +428,12 @@ def export_backup(
         if settings_file.is_symlink() or not settings_file.is_file():
             raise BackupError(f"Unzulässige Einstellungsdatei (Symlink/kein File): {settings_file}")
         entries.append(("data/area52_settings.json", _validate_strict_settings(settings_file.read_bytes())))
+
+    notes_file = data_dir / "area52_notes.json"
+    if notes_file.exists():
+        if notes_file.is_symlink() or not notes_file.is_file():
+            raise BackupError("data/area52_notes.json ist keine reguläre Datei.")
+        entries.append(("data/area52_notes.json", _validate_strict_notes(notes_file.read_bytes())))
 
     files_dir = data_dir / "files"
     for fid, expected_size in sorted(ref_files.items()):
@@ -541,6 +565,8 @@ def verify_backup(
         _validate_strict_rooms(archive_blobs["data/area52_rooms.json"])
     if "data/area52_settings.json" in archive_blobs:
         _validate_strict_settings(archive_blobs["data/area52_settings.json"])
+    if "data/area52_notes.json" in archive_blobs:
+        _validate_strict_notes(archive_blobs["data/area52_notes.json"])
     for fid, expected_size in ref_files.items():
         key = f"data/files/{fid}"
         if key not in archive_blobs:

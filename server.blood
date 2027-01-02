@@ -222,6 +222,10 @@ pub service Area52Api {
     fn approval_reports() -> Vec<Approval> fails { ApiError }
     fn approval_reported(id: str) -> () fails { ApiError }
     fn decide(session: SessionView, operator: bool, id: str, decision: str) -> Approval fails { ApiError }
+    fn list_notes() -> Vec<Note> fails { ApiError }
+    fn create_note(q: NoteRequest) -> Note fails { ApiError }
+    fn update_note(id: str, change: NoteChange) -> Note fails { ApiError }
+    fn delete_note(id: str) -> () fails { ApiError }
     fn listen_port() -> u16
     fn resume_session(q: ResumeRequest) -> LoginResponse fails { ApiError }
     fn open_session(agent_id: str, harness: str, model: str, relogin_key: Option<str>, effort: Option<str>) -> LoginResponse fails { ApiError }
@@ -250,6 +254,7 @@ pub service Area52Api {
     fn authorize(token: str, scope: str) -> SessionView fails { ApiError }
     fn authenticate(token: str, scope: str) -> Option<SessionView>
     fn list_sessions() -> Vec<SessionView>
+    fn operator_presence() -> (Vec<str>, Vec<PersistedAck>)
     fn api_create_message(session: SessionView, payload: MessageRequest) -> (MessageResponse, bool, bool) fails { ApiError }
     fn api_list_messages(session: SessionView, since: u64) -> MessagesResponse fails { ApiError }
     fn api_ack_message(session: SessionView, message_id: str) -> AckResponse fails { ApiError }
@@ -442,6 +447,48 @@ pub layer Area52Memory(
                 save_approvals(next)?
             }
             public_approval(item)
+        })
+    }
+
+    let notes: std.sync.Mutex<NoteTable> = std.sync.Mutex.new<NoteTable>(NoteTable {})
+
+    fn list_notes() -> Vec<Note> fails { ApiError } {
+        notes.with(|mut table: NoteTable| {
+            load_notes(mut table)?
+            table.entries.clone()
+        })
+    }
+
+    fn create_note(q: NoteRequest) -> Note fails { ApiError } {
+        let fresh: str = new_token()?
+        notes.with(|mut table: NoteTable| {
+            load_notes(mut table)?
+            let next: NoteTable = table.clone()
+            let item: Note = add_note(mut next, q, std.time.wall_ns() / 1000000000i64, fresh)?
+            save_notes(next)?
+            table = next.clone()
+            item
+        })
+    }
+
+    fn update_note(id: str, change: NoteChange) -> Note fails { ApiError } {
+        notes.with(|mut table: NoteTable| {
+            load_notes(mut table)?
+            let next: NoteTable = table.clone()
+            let item: Note = change_note(mut next, id, change, std.time.wall_ns() / 1000000000i64)?
+            save_notes(next)?
+            table = next.clone()
+            item
+        })
+    }
+
+    fn delete_note(id: str) -> () fails { ApiError } {
+        notes.with(|mut table: NoteTable| {
+            load_notes(mut table)?
+            let next: NoteTable = table.clone()
+            remove_note(mut next, id)?
+            save_notes(next)?
+            table = next.clone()
         })
     }
 
@@ -749,6 +796,29 @@ pub layer Area52Memory(
             .Some(session) => Option.Some(session_view(session)),
             .None => Option.None,
         }
+    }
+
+    // The operator may inspect receipts for their own messages only.
+    fn operator_presence() -> (Vec<str>, Vec<PersistedAck>) {
+        let listening: Vec<str> = presence.with(|mut p: SsePresenceState| {
+            let ids: Vec<str> = []
+            for sid in p.session_counts.keys_view() { ids.push(sid.clone()) }
+            ids
+        })
+        let receipts: Vec<PersistedAck> = messages.with(|mut m: MessageState| {
+            let rows: Vec<PersistedAck> = []
+            for id in m.acks.keys_view() {
+                if m.messages.get_cloned_str(id.clone()) is .Some(msg) {
+                    if msg.sender_session_id == "operator" && !msg.deleted {
+                        if m.acks.get_cloned_str(id.clone()) is .Some(ids) {
+                            rows.push(PersistedAck { message_id: id.clone(), session_ids: ids.items() })
+                        }
+                    }
+                }
+            }
+            rows
+        })
+        (listening, receipts)
     }
 
     fn list_sessions() -> Vec<SessionView> {
@@ -1268,6 +1338,7 @@ pub layer Area52Memory(
                         name: next_name,
                         topic: next_topic,
                         members: next_members,
+                        cleared_through: rm.cleared_through,
                     }
                     updated_opt = Option.Some(u.clone())
                     next_rooms.push(u)
@@ -1280,8 +1351,42 @@ pub layer Area52Memory(
                 .None => fail ApiError.RoomNotFound {},
             }
             let next_state = PersistedRooms { next_room_serial: state.next_room_serial, rooms: next_rooms }
-            save_area52_rooms(next_state.clone())?
+            if !payload.clear_history {
+                save_area52_rooms(next_state.clone())?
+                state = next_state
+                return updated
+            }
+            let through: u64 = registry.with(|mut r: Registry| {
+                messages.with(|mut m: MessageState| {
+                    files.with(|mut f: FileState| {
+                        let limit: u64 = m.next_cursor - 1u64
+                        for idx in 0..next_state.rooms.len() {
+                            if next_state.rooms[idx].room_id == room_id { next_state.rooms[idx].cleared_through = limit }
+                        }
+                        let next_m: MessageState = m.clone()
+                        let next_f: FileState = f.clone()
+                        let unused: Vec<str> = clear_room_messages(mut next_m, room_id)
+                        for file_id in unused {
+                            let _meta = next_f.files.remove(file_id.clone())
+                            let _bytes = next_f.contents.remove(file_id.clone())
+                        }
+                        // Erst der geleerte Verlauf, dann der Raum: Neue Mitglieder sehen so nie alten Inhalt.
+                        // Scheitert der Raum, kommt der alte Verlauf zurück. Dateien gehen erst nach beidem.
+                        save_area52_states_locked(r, next_m, next_f)?
+                        let saved: Result<(), ApiError> = try { save_area52_rooms(next_state.clone())? }
+                        if saved.is_err() {
+                            save_area52_states_locked(r, m, f)?
+                            fail ApiError.Persistence {}
+                        }
+                        m = next_m
+                        f = next_f
+                        for file_id in unused { remove_file_bytes("data", file_id.clone()) }
+                        limit
+                    })
+                })
+            })
             state = next_state
+            updated.cleared_through = through
             updated
         })
     }
@@ -1898,6 +2003,8 @@ priv fn api_error_response(err: ApiError) -> http.Response {
         .ApprovalMissing => http.Response.error_json(404u16, "approval_missing", "approval request not found"),
         .ApprovalClosed => http.Response.error_json(409u16, "approval_closed", "approval request is no longer open"),
         .ApprovalBusy => http.Response.error_json(409u16, "approval_busy", "a request for this service is already open or too many requests are open"),
+        .NoteMissing => http.Response.error_json(404u16, "note_missing", "note not found"),
+        .NotesFull => http.Response.error_json(409u16, "notes_full", "too many notes, delete finished ones first"),
     }
 }
 
@@ -2104,6 +2211,10 @@ priv fn area52_add_routes(mut b: http.RouterBuilder) fails { http.RouteConflict 
     b.add(http.Method.Post, "/v1/approvals", 37u32)?
     b.add(http.Method.Get, "/v1/approvals/{id}", 38u32)?
     b.add(http.Method.Post, "/v1/approvals/{id}/decision", 39u32)?
+    b.add(http.Method.Get, "/v1/operator/notes", 40u32)?
+    b.add(http.Method.Post, "/v1/operator/notes", 41u32)?
+    b.add(http.Method.Post, "/v1/operator/notes/{id}", 42u32)?
+    b.add(http.Method.Post, "/v1/operator/notes/{id}/delete", 43u32)?
     b.add(http.Method.Get, "/v1/operator/wakers", 28u32)?
     b.add(http.Method.Post, "/v1/operator/wakers", 29u32)?
 }
@@ -2572,7 +2683,12 @@ pub layer Area52App: http.App needs { Area52Api, std.sys.Fs } {
                     let token: str = req.bearer() ?? ""
                     let _session: SessionView = Area52Api.authorize(token, "sessions.read")?
                     let sessions: Vec<SessionView> = Area52Api.list_sessions()
-                    http.Response.json(200u16, SessionsResponse { sessions })
+                    if view_is_operator(_session) {
+                        let (listening, receipts): (Vec<str>, Vec<PersistedAck>) = Area52Api.operator_presence()
+                        http.Response.json(200u16, OperatorSessions { sessions, listening, receipts })
+                    } else {
+                        http.Response.json(200u16, SessionsResponse { sessions })
+                    }
                 } catch {
                     err => api_error_response(err),
                 }
@@ -2957,6 +3073,11 @@ priv fn publish_approval_sse(item: Approval) needs { http.SseHub } {
     let _s: u64 = http.SseHub.publish(sse_topic_session(item.session_id), http.SseFrame.data(frame))
 }
 
+// Andere Fenster des Operators laden die Merkliste neu. Der Inhalt geht nie über den Ereignisstrom.
+priv fn publish_notes_sse() needs { http.SseHub } {
+    let _n: u64 = http.SseHub.publish("operator", http.SseFrame.data("{\"type\":\"notes\"}"))
+}
+
 // Meldet Ergebnisse als normale Chatnachricht. Die erreicht jeden Agenten, egal in welcher App.
 priv fn send_approval_reports(operator: SessionView) needs { Area52Api, http.SseHub } fails { ApiError } {
     for item in Area52Api.approval_reports()? {
@@ -3060,6 +3181,13 @@ pub layer Area52Exchange: http.Exchange needs { Area52Api, http.App, http.SseHub
             return http.Outcome.Reply(response)
         }
         match req.route_id() {
+            6u32 => {
+                let response = http.App.handle(mut req)
+                if response.status == 200u16 {
+                    let _n: u64 = http.SseHub.publish("operator", http.SseFrame.data("{\"type\":\"sessions\"}"))
+                }
+                http.Outcome.Reply(response)
+            }
             16u32 => {
                 let response = http.App.handle(mut req)
                 if response.status == 200u16 {
@@ -3346,6 +3474,53 @@ pub layer Area52Exchange: http.Exchange needs { Area52Api, http.App, http.SseHub
                     publish_approval_sse(item)
                     if is_op { send_approval_reports(session)? }
                     http.Outcome.Reply(http.Response.json(200u16, ApprovalResponse { approval: item }))
+                } catch {
+                    err => http.Outcome.Reply(api_error_response(err)),
+                }
+            }
+            40u32 => {
+                try {
+                    let _session: SessionView = Area52Api.authorize(req.bearer() ?? "", "operator.write")?
+                    http.Outcome.Reply(http.Response.json(200u16, NotesResponse { notes: Area52Api.list_notes()? }))
+                } catch {
+                    err => http.Outcome.Reply(api_error_response(err)),
+                }
+            }
+            41u32 => {
+                try {
+                    let session: SessionView = Area52Api.authorize(req.bearer() ?? "", "operator.write")?
+                    let payload: NoteRequest = decode_area52_json<NoteRequest>(req)?
+                    if !payload.message_id.is_empty() {
+                        let known: bool = false
+                        for message in Area52Api.api_list_messages(session, 0u64)?.messages {
+                            if message.message_id == payload.message_id && !message.deleted { known = true }
+                        }
+                        if !known { fail ApiError.MessageNotFound {} }
+                    }
+                    let note: Note = Area52Api.create_note(payload)?
+                    publish_notes_sse()
+                    http.Outcome.Reply(http.Response.json(201u16, NoteResponse { note }))
+                } catch {
+                    err => http.Outcome.Reply(api_error_response(err)),
+                }
+            }
+            42u32 => {
+                try {
+                    let _session: SessionView = Area52Api.authorize(req.bearer() ?? "", "operator.write")?
+                    let payload: NoteChange = decode_area52_json<NoteChange>(req)?
+                    let note: Note = Area52Api.update_note(req.param(0u64) ?? "", payload)?
+                    publish_notes_sse()
+                    http.Outcome.Reply(http.Response.json(200u16, NoteResponse { note }))
+                } catch {
+                    err => http.Outcome.Reply(api_error_response(err)),
+                }
+            }
+            43u32 => {
+                try {
+                    let _session: SessionView = Area52Api.authorize(req.bearer() ?? "", "operator.write")?
+                    Area52Api.delete_note(req.param(0u64) ?? "")?
+                    publish_notes_sse()
+                    http.Outcome.Reply(http.Response.json(200u16, NotesResponse { notes: Area52Api.list_notes()? }))
                 } catch {
                     err => http.Outcome.Reply(api_error_response(err)),
                 }

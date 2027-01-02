@@ -392,6 +392,19 @@ assert not wakes("Hallo", sender_session_id="other")
 assert not wakes("@qwen-code", type="direct", recipient_session_id="other")
 assert wakes("", file_ids=["file-1"])
 assert wakes("> @Leo Frage?\n@qwen-code ja")
+def check_confirm_failure_is_harmless():
+    saved = mcp.http_json
+    def broken(*a, **k):
+        raise mcp.ExpiredToken("HTTP 401")
+    try:
+        mcp.http_json = broken
+        rec = {"session_id": "me", "name": "Probe", "token": "t"}
+        msg = {"sender_session_id": "operator", "type": "public", "content": "@Probe", "cursor": 5, "message_id": "m5"}
+        mcp.confirm_delivery("probe", rec, [msg])
+        assert "confirmed_cursor" not in rec
+    finally:
+        mcp.http_json = saved
+check_confirm_failure_is_harmless()
 print("ALL AREA52_RELAY V3 + MCP SECURITY (PUNKT D) UNIT TESTS PASSED!")
 
 # Ungerichtete Meldungen und direkte Fragen dürfen nicht zusammengefasst werden.

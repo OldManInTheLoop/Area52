@@ -1,0 +1,16 @@
+namespace area52
+
+test "one open note per message, reopened after done" {
+    let table = NoteTable {}
+    let a: Note = add_note(mut table, NoteRequest { message_id: "message-1" }, 10i64, "a")?
+    let b: Note = add_note(mut table, NoteRequest { message_id: "message-1", text: " später " }, 11i64, "b")?
+    assert(a.note_id == b.note_id)
+    assert(b.text == "später")
+    assert(table.entries.len() == 1u64)
+    let done: Note = change_note(mut table, "a", NoteChange { done: .Some(true) }, 12i64)?
+    assert(done.done_at == 12i64 && done.text == "später")
+    let c: Note = add_note(mut table, NoteRequest { message_id: "message-1" }, 13i64, "c")?
+    assert(c.note_id == "c")
+    remove_note(mut table, "a")?
+    assert(table.entries.len() == 1u64)
+}

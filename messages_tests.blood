@@ -412,3 +412,21 @@ test "edit, soft-delete, and task status enforce permissions and update message"
     let edit_after_del = try edit_message_content(mut state, msg.message_id.clone(), "operator", true, "nope", "2026-12-28T00:02:00Z")
     assert edit_after_del.is_err()
 }
+
+test "clearing a room removes its messages and reports files no longer used" {
+    let registry = new_registry()
+    let alice = login(mut registry, "alice", "test", "model")?
+    let state = new_message_state()
+    let _kept = create_message(mut state, alice, "room-1", .Public, .None, .None, "main", "2027-01-02T00:00:00Z", .None, ["file-2"])?
+    let old = create_message(mut state, alice, "room-2", .Public, .None, .None, "old", "2027-01-02T00:00:01Z", .Some("k"), ["file-1", "file-2"])?
+    let _dm = create_message(mut state, alice, "room-2", .Direct, .Some("operator"), .None, "private", "2027-01-02T00:00:02Z", .None, [])?
+    ack_message(mut state, old.message_id.clone(), alice.session_id.clone())?
+
+    assert clear_room_messages(mut state, "room-2") == ["file-1"]
+    assert state.order.len() == 2u64
+    assert state.messages.len() == 2u64
+    assert !state.acks.contains(old.message_id)
+    let again = create_message(mut state, alice, "room-2", .Public, .None, .None, "new", "2027-01-02T00:00:03Z", .Some("k"), [])?
+    assert again.cursor == 4u64
+    assert clear_room_messages(mut state, "room-9").is_empty()
+}

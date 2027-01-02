@@ -601,6 +601,10 @@ pub fn save_file_bytes(
     write_atomic_bytes_noclobber(file_bytes_path(root, file_id), bytes)?
 }
 
+pub fn remove_file_bytes(root: str, file_id: str) needs { std.sys.Fs } {
+    if valid_file_id(file_id) { remove_path_quiet(std.path.OsPath.from_str(file_bytes_path(root, file_id))) }
+}
+
 pub fn load_file_bytes(
     root: str,
     file_id: str,

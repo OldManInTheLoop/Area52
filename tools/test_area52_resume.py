@@ -89,15 +89,29 @@ class Restart(unittest.TestCase):
             self.assertLess(status, 300, path)
         return reply
 
-    def rpc(self, tool, name="Anna", cid="window", key=None, fail=False, **params):
+    def test_waiting_again_after_a_bridge_restart_keeps_the_name(self):
+        joined = self.rpc("join", name="DSH", cid="mcp:vorher", harness="DeepSeek Harness", model="demo-1")
+        self.assertIn("nicht neu an", joined["naechster_schritt"] + joined["auf_empfang_bleiben"])
+        self.stop(self.mcp); self.bridge()
+        self.assertEqual(self.rpc("wait", name="DSH", cid="mcp:nachher", timeout_s=5)["status"], "timeout")
+        sessions = self.api("sessions", token=self.op)["sessions"]
+        self.assertEqual([s["agent_id"] for s in sessions if s["agent_id"].startswith("DSH")], ["DSH"])
+
+    def rpc(self, tool, name="Anna", cid="window", key=None, fail=False, human=False, **params):
         field = "name" if tool == "join" else "from_name" if tool == "send" else "for_name"
-        headers = {"X-Area52-Client-Id": cid, "X-Area52-Key": self.keys.get(name, "") if key is None else key}
+        # "mcp:" steht für eine gemeinsame MCP-Verbindung ohne eigene Fensterkennung.
+        own = {"Mcp-Session-Id": cid[4:]} if cid.startswith("mcp:") else {"X-Area52-Client-Id": cid}
+        if human:
+            own["X-Area52-Takeover"] = "1"
+        headers = {**own, "X-Area52-Key": self.keys.get(name, "") if key is None else key}
         data = dict(jsonrpc="2.0", id=1, method="tools/call",
                     params=dict(name="area52_" + tool, arguments={field: name, **params}))
         status, reply = request(self.mp, "/mcp", data, headers)
         self.assertEqual(status, 200)
         self.assertEqual(reply["result"]["isError"], fail, tool)
         result = reply["result"]["structuredContent"]
+        if tool == "join" and not fail:
+            self.code = result["fenster_code"]
         if tool == "join" and not fail and result.get("relogin_key"):
             self.keys[name] = result["relogin_key"]
         return result
@@ -129,8 +143,10 @@ class Restart(unittest.TestCase):
                 self.assertTrue(rule.startswith("PFLICHT"))
                 self.assertIn("nach jeder erledigten Aufgabe", rule)
                 self.assertIn(way, rule)
+                self.assertEqual("keine Höchstzahl" in rule, harness in ("Codex", "DeepSeek Harness", "Antigravity"))
                 sent = self.rpc("send", name=name, cid=name, text="fertig", room_id="room-1")["naechster_schritt"]
                 self.assertIn("bis der Operator Stopp sagt", sent)
+                self.assertEqual("keine Höchstzahl" in sent, not harness.startswith("Pi"))
                 self.assertEqual("wait_command" in sent, harness in ("Claude Code", "Antigravity"))
                 self.assertEqual("Erweiterung von Pi" in sent, harness.startswith("Pi"))
 
@@ -161,10 +177,30 @@ class Restart(unittest.TestCase):
         result = subprocess.run([*cmd, "--timeout", "5"], env=env, timeout=9, capture_output=True)
         self.assertEqual(result.returncode, 2)
         self.assertEqual(json.loads(result.stdout)["status"], "timeout")
-        self.join(cid="other", uebernehmen=True)
+        self.join(cid="other", human=True)
         result = subprocess.run(cmd, env=env, timeout=4, capture_output=True)
         self.assertEqual(result.returncode, 3)
         self.assertNotIn(self.keys["Anna"].encode(), result.stderr)
+
+    def test_endless_listener_is_refused_where_it_cannot_wake(self):
+        self.join()
+        for harness in ("Codex", "DeepSeek Harness"):
+            with self.subTest(harness):
+                name = "App-" + harness.split()[0]
+                cmd = shlex.split(self.rpc("join", name=name, cid=name, harness=harness, model="test-1")["wait_command"])
+                self.assertEqual(cmd[-2:], ["--timeout", "300"])
+                keyfile = Path(self.root, name + ".key")
+                keyfile.write_text(self.keys[name])
+                env = {**os.environ, "HOME": self.root, "AREA52_KEY_FILE": str(keyfile),
+                       "AREA52_MCP_URL": f"http://127.0.0.1:{self.mp}/mcp", "PYTHONDONTWRITEBYTECODE": "1"}
+                self.api("messages", dict(type="public", content=f"@{name} da?"), self.op)
+                endless = subprocess.run(cmd[:-2], env=env, timeout=8, capture_output=True, text=True)
+                self.assertEqual(endless.returncode, 3, endless)
+                self.assertIn("wacht nicht auf", endless.stderr)
+                self.assertNotIn(self.keys[name], endless.stderr)
+                # Die Ablehnung darf die Nachricht nicht verbrauchen.
+                out = subprocess.run(cmd, env=env, timeout=8, capture_output=True, text=True)
+                self.assertEqual(json.loads(out.stdout)["message"]["content"], f"@{name} da?")
 
     def test_listener_both_restarts(self):
         cmd, env = self.listener()
@@ -264,7 +300,7 @@ class Restart(unittest.TestCase):
         self.bridge()
         err = self.rpc("wait", cid="new", fail=True, timeout_s=5)
         self.assertIn("area52_join", err["error"])
-        joined = self.join(cid="new", uebernehmen=True)
+        joined = self.join(cid="new", fenster_code=self.code)
         self.assertEqual(joined["cursor"], start)
         self.assertIn(f"since={start}", joined["naechster_schritt"])
         for i in range(8):
@@ -279,17 +315,31 @@ class Restart(unittest.TestCase):
         if restart:
             self.stop(self.mcp)
             self.bridge()
-        refused = self.join(cid=second, fail=True)
-        self.assertTrue(refused["name_belegt"])
-        self.assertNotEqual(refused["vorschlag_name"], "Anna")
+        code, key = self.code, self.keys["Anna"]
+        # Auch wer uebernehmen=true oder einen geratenen Code schickt, bekommt nur einen freien Namen.
+        for extra in ({}, {"uebernehmen": True}, {"fenster_code": "0" * 64}, {"_mensch": True}):
+            other = self.join(cid=second, **extra)
+            self.assertTrue(other["name_geaendert"])
+            self.assertRegex(other["name"], r"^Anna-\d+$")
+            self.assertNotEqual(other["session_id"], sid)
+            self.assertIn(other["name"], other["naechster_schritt"])
+            self.assertIn("--name " + other["name"], other["wait_command"])
+        name = other["name"]
         self.rpc("send", cid=first, text="still here", room_id="room-1")
-        self.assertEqual(self.join(cid=second, uebernehmen=True)["session_id"], sid)
+        self.rpc("send", cid=first, text="for two", to=name)
+        got = self.rpc("wait", name=name, cid=second, key=key, timeout_s=5, only_for_me=True)["message"]
+        self.assertEqual(got["content"], "for two")
+        self.rpc("send", name=name, cid=second, key=key, text="for one", to="Anna")
+        got = self.rpc("wait", cid=first, timeout_s=5, only_for_me=True)["message"]
+        self.assertEqual(got["content"], "for one")
+        again = self.join(cid=first, fenster_code=code)
+        self.assertEqual((again["name"], again["session_id"]), ("Anna", sid))
 
     def test_second_window_cannot_take_name_in_use(self):
-        for first, second in (("A", "B"), ("A", ""), ("", "B"), ("", "")):
+        for first, second in (("A", "B"), ("A", ""), ("", "B"), ("", ""), ("mcp:x", "mcp:x"), ("mcp:x", "mcp:y")):
             for restart in (False, True):
                 with self.subTest(first=first, second=second, restart=restart):
-                    self.join(uebernehmen=True)
+                    self.join(human=True)
                     self.stop(self.mcp)
                     shutil.rmtree(self.root + "/resume", ignore_errors=True)
                     self.bridge()
@@ -300,20 +350,70 @@ class Restart(unittest.TestCase):
         self.join(cid="A")
         self.assertNotIn("name_belegt", self.join(cid="B", key="wrong-key-123456", fail=True))
 
+    def test_new_windows_at_once_get_different_names(self):
+        sid = self.join(cid="")["session_id"]
+        with concurrent.futures.ThreadPoolExecutor(8) as pool:
+            new = list(pool.map(lambda _: self.join(cid="mcp:x"), range(8)))
+        self.assertEqual(len({n["name"] for n in new}), 8)
+        self.assertEqual(len({n["session_id"] for n in new} | {sid}), 9)
+
+    def test_window_keeps_its_free_name(self):
+        self.join(cid="A")
+        self.assertEqual([self.join(cid="B")["name"] for _ in range(2)], ["Anna-2", "Anna-2"])
+
+    def test_changing_connection_keeps_working(self):
+        # FreeHand öffnet für jeden Aufruf eine neue MCP-Verbindung.
+        self.join(cid="mcp:1")
+        for restart in (False, True):
+            if restart:
+                self.stop(self.mcp)
+                self.bridge()
+            self.rpc("send", cid="mcp:2", text="a", room_id="room-1")
+            self.rpc("read", cid="mcp:3")
+            self.assertEqual(self.join(cid="mcp:4", key=self.keys["Anna"])["name"], "Anna-3" if restart else "Anna-2")
+
+    def test_replaced_connection_is_refused(self):
+        self.join(cid="mcp:old")
+        self.assertEqual(self.join(cid="mcp:new", fenster_code=self.code)["name"], "Anna")
+        for restart in (False, True):
+            if restart:
+                self.stop(self.mcp)
+                self.bridge()
+            self.assertTrue(self.rpc("sessions", cid="mcp:old", fail=True)["abgeloest"])
+            self.rpc("sessions", cid="mcp:new")
+            self.rpc("sessions", cid="mcp:other")
+
+    def test_foreign_key_gets_no_name(self):
+        self.join(cid="A")
+        for extra in ({}, {"fenster_code": self.code}):
+            refused = self.join(cid="B", key="wrong-key-123456", fail=True, **extra)
+            self.assertNotIn("name", refused)
+        names = [s["agent_id"] for s in self.api("sessions", token=self.op)["sessions"]]
+        self.assertNotIn("Anna-2", names)
+
+    def test_free_name_listener_finds_shared_key(self):
+        cmd, env = self.listener()
+        other = self.join(cid="B")
+        self.assertEqual(other["name"], "Anna-2")
+        self.api("messages", dict(type="public", content="@Anna-2 hi"), self.op)
+        out = subprocess.check_output(shlex.split(other["wait_command"]), timeout=8,
+                                      env={k: v for k, v in env.items() if k != "AREA52_KEY_FILE"} | {"AREA52_CLIENT_ID": "B"})
+        self.assertEqual(json.loads(out)["message"]["content"], "@Anna-2 hi")
+
     def test_waiting_window_keeps_name(self):
         self.join(cid="")
         with concurrent.futures.ThreadPoolExecutor() as pool:
             waiting = pool.submit(self.rpc, "wait", cid="", timeout_s=5)
             time.sleep(1)
-            self.assertTrue(self.join(cid="B", fail=True)["name_belegt"])
+            self.assertEqual(self.join(cid="B")["name"], "Anna-2")
             self.assertEqual(waiting.result()["status"], "timeout")
 
     def test_name_is_free_after_ten_minutes(self):
         sys.path.insert(0, str(MCP.parent))
         import area52_mcp as bridge
         now = time.time()
-        self.assertTrue(bridge.name_in_use("Anna", "B", {"client_digest": "", "last_use": now - 300}))
-        self.assertIsNone(bridge.name_in_use("Anna", "B", {"client_digest": "", "last_use": now - 700}))
+        self.assertTrue(bridge.name_in_use("Anna", "B", {"client_digest": "", "last_use": now - 7000}))
+        self.assertIsNone(bridge.name_in_use("Anna", "B", {"client_digest": "", "last_use": now - 7300}))
         self.assertIsNone(bridge.name_in_use("Anna", "B", {"client_digest": ""}))
 
     def test_new_window_after_server_restart(self):
@@ -323,7 +423,7 @@ class Restart(unittest.TestCase):
         self.operator()
         self.api("messages", dict(type="public", content="missed"), self.op)
         self.rpc("wait", cid="new", fail=True, timeout_s=5)
-        joined = self.join(cid="new", uebernehmen=True)
+        joined = self.join(cid="new", fenster_code=self.code)
         self.assertEqual(joined["cursor"], initial)
         msg = self.rpc("wait", cid="new", timeout_s=5)["message"]
         self.assertEqual(msg["content"], "missed")
@@ -378,7 +478,7 @@ class Restart(unittest.TestCase):
 
     def test_takeovers(self):
         self.join()
-        self.join(cid="new", uebernehmen=True)
+        self.join(cid="new", fenster_code=self.code)
         self.stop(self.mcp)
         self.bridge()
         self.assertTrue(self.rpc("sessions", fail=True)["abgeloest"])

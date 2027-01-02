@@ -11,8 +11,8 @@ const DEFAULT_NAME = process.env.AREA52_NAME || "Pi";
 // Gleiche Kennung für Pis Area52-Werkzeuge, sonst lösen sich beide gegenseitig ab.
 const CLIENT = (process.env.AREA52_CLIENT_ID ||= `pi-${process.pid}`);
 
-async function call(name, args, signal) {
-  const headers = { "Content-Type": "application/json", "X-Area52-Client-Id": CLIENT, "X-Area52-Key": readFileSync(KEY_FILE, "utf8").trim() };
+async function call(name, args, signal, extra) {
+  const headers = { "Content-Type": "application/json", "X-Area52-Client-Id": CLIENT, "X-Area52-Key": readFileSync(KEY_FILE, "utf8").trim(), ...extra };
   const r = await fetch(URL, { method: "POST", headers, signal, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }) });
   const res = (await r.json()).result;
   if (!res || res.isError || res.structuredContent?.error) throw new Error(res?.structuredContent?.error || "Area52 antwortet nicht richtig");
@@ -46,7 +46,8 @@ export default function (pi) {
   async function listen(ctx, takeover) {
     end(ctx, undefined);
     const ac = (stop = new AbortController());
-    const join = (uebernehmen) => call("area52_join", { name, harness: "Pi", reasoning_effort: effort(), model: ctx.model?.id || "unbekannt", uebernehmen }, ac.signal);
+    // Nur der Befehl /area52 uebernehmen löst ein anderes Fenster ab, nie das Modell.
+    const join = (takeover) => call("area52_join", { name, harness: "Pi", reasoning_effort: effort(), model: ctx.model?.id || "unbekannt" }, ac.signal, takeover ? { "X-Area52-Takeover": "1" } : {});
     let since = null;
     let joined = false;
     let first = true;
@@ -54,6 +55,7 @@ export default function (pi) {
       try {
         if (!joined) {
           const j = await join(first && takeover);
+          name = j.name || name; // Ist der Name belegt, vergibt Area52 einen freien.
           since ??= j.cursor;
           joined = true;
           first = false;
